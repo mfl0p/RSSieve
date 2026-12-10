@@ -16,20 +16,27 @@
 	Then n = NMIN + hoff + D*u.
 
 	Hash table:
-	  Local memory holds NB buckets of four 16-bit fingerprints (one ulong per bucket).
+	  Local memory holds NB buckets of four 15-bit fingerprints and an overflow flag (one ulong per bucket).
 	  Global memory holds the 16-bit baby step index j for every slot.
 	  A lookup reads one bucket (usually), compares 4 fingerprints at once, and stops at a bucket
-	  with an empty lane.  On a fingerprint match we read j from global memory and confirm with
-	  a powmod, B^-j == gamma.  False fingerprint matches are about 1 in 10^4 lookups.
-	  setuprecord caps m at PLAN_MAXM = 2*NB (50% load): lookups that miss probe until a bucket with
-	  an empty lane, and a warp waits for its slowest lane (~3 bucket reads at 50% load, ~13 at 75%).
-	  The host always builds NB = PLAN_MAXM/2 = 2048 buckets (16KB), so m <= 4096.
+	  that never overflowed.  On a fingerprint match we read j from global memory and confirm with
+	  a powmod, B^-j == gamma.  False fingerprint matches are about 1 in 8000 bucket reads.
+	  setuprecord caps m at PLAN_MAXM = 2*NB (50% load).  The host always builds NB = PLAN_MAXM/2 =
+	  2048 buckets (16KB), so m <= 4096.
 
-	  Bucket layout (one ulong = four 16-bit lanes, lane 0 in the low bits):
-	    bit 63..48   47..32   31..16   15..0
-	        lane 3   lane 2   lane 1   lane 0      a lane value of 0 means empty
+	  Bucket layout (one ulong = four 15-bit fingerprint lanes in 16-bit fields, lane 0 in the low bits):
+	    bit 63..48   47..32   31..16   15   14..0
+	        lane 3   lane 2   lane 1   OVF  lane 0      a lane value of 0 means empty
 	  Inserts treat each bucket as two uints (word 0 = lanes 0,1, word 1 = lanes 2,3) so they can
 	  use 32-bit local atomic_cmpxchg.  Slot index in global memory = bucket*4 + lane.
+
+	  Overflow flag (OVF, bit 15): an insert that finds a bucket full sets its flag before it moves on
+	  to the next bucket (linear probing).  A value stored past its home bucket h set the flag of every
+	  bucket from h up to the one it is in, so a lookup can stop at the first bucket without the flag:
+	  no value of its home bucket is stored further on.  The flag is only set on a full bucket, so it
+	  never marks an empty lane 0.  Stopping at an unflagged bucket instead of at a bucket with an empty
+	  lane cuts the probes of a warp, which waits for its slowest lane: at 50% load many buckets are
+	  full, few have overflowed.
 
 	Thread start powers B^-lid and B^(m*lid) are built by doubling in local memory, ~4 mulmods
 	per work-item.
@@ -58,9 +65,11 @@
 */
 
 #define NUM_SLOTS (NB*4)			// hash slots: NB buckets x 4 lanes
-#define HASH_MUL 0x9E3779B97F4A7C15UL		// 2^64 / golden ratio, multiplicative hash
+#define HASH_MUL32 0x9E3779B1u			// 2^32 / golden ratio (odd), multiplicative hash
 #define LANE_ONES 0x0001000100010001UL		// 1 in each 16-bit lane
-#define LANE_HIGH_BITS 0x8000800080008000UL	// top bit of each 16-bit lane
+#define LANE_FP_BITS 0x7FFF7FFF7FFF7FFFUL	// the fingerprint bits of each 16-bit lane
+#define FP_MASK 0x7FFFu				// 15-bit fingerprints
+#define OVF_FLAG 0x8000u			// bucket overflow flag, bit 15 of word 0 (lane 0's top bit)
 
 // Is k*b^n+c still a candidate?  Read only: bits are cleared by the clearfactors kernel after
 // the whole segment has run, so every prime in a segment that divides a remaining term reports it,
@@ -77,18 +86,25 @@ STATIC_INLINE int term_remaining( __global const uint *g_bitmap, const uint seq_
 	return (g_bitmap[word_idx] & bit_mask) != 0;
 }
 
-// Hash a montgomery value: returns its home bucket in [0, NB) and writes a nonzero 16 bit
+// Hash a montgomery value: returns its home bucket in [0, NB) and writes a nonzero 15 bit
 // fingerprint (0 is reserved to mark an empty lane).
+// Only the low 32 bits of the value are hashed, with one 32-bit multiply: the values are fully reduced
+// residues spread over [0, p), so their low bits are already uniform, and below 2^32 the low word is the
+// whole value.  The odd multiplier makes the hash a bijection of the low word: the bucket comes from its
+// top bits (all 32 bits of the value mixed in) and the fingerprint from its low 15 bits.  The hash only
+// places values in the table, it changes no value computed, so it does not change the checksum.
 STATIC_INLINE uint hash_position(ulong value, uint *fingerprint){
-	const ulong hash = value * HASH_MUL;
-	const uint fp = (uint)(hash >> 16) & 0xFFFFu;
+	const uint hash = (uint)value * HASH_MUL32;
+	const uint fp = hash & FP_MASK;
 	*fingerprint = fp ? fp : 1u;
-	return mul_hi((uint)(hash >> 32), (uint)NB);	// scale top 32 bits to [0, NB) without a divide
+	return mul_hi(hash, (uint)NB);	// scale top bits to [0, NB) without a divide
 }
 
 // Insert baby step value B^-j with index j.  The fingerprint goes into the first empty lane of
 // the home bucket (or the next bucket with room, linear probing); j goes into the matching slot
-// of the global index table.  Lock free: lanes are claimed with 32-bit atomic_cmpxchg.
+// of the global index table.  Lock free: lanes are claimed with 32-bit atomic_cmpxchg.  A full bucket
+// gets its overflow flag before the insert moves on (the cmpxchg of a lane 0 or 1 insert into the same
+// word fails on the flag change and retries, lane 0 is already in use when the flag is set).
 STATIC_INLINE void hash_insert(__local uint *l_words, __global ushort *g_baby_idx, ulong value, uint j){
 	uint fp;
 	uint bucket = hash_position(value, &fp);
@@ -98,7 +114,7 @@ STATIC_INLINE void hash_insert(__local uint *l_words, __global ushort *g_baby_id
 			uint old_word = *word_ptr;
 			while(true){
 				uint new_word, lane;
-				if( !(old_word & 0xFFFFu) ){		new_word = old_word | fp;		lane = 0;	}
+				if( !(old_word & FP_MASK) ){		new_word = old_word | fp;		lane = 0;	}
 				else if( !(old_word >> 16) ){		new_word = old_word | (fp << 16);	lane = 1;	}
 				else break;			// both lanes of this word used
 				const uint prev = atomic_cmpxchg(word_ptr, old_word, new_word);
@@ -109,32 +125,33 @@ STATIC_INLINE void hash_insert(__local uint *l_words, __global ushort *g_baby_id
 				old_word = prev;		// lost the race, retry this word
 			}
 		}
-		bucket = (bucket + 1 == NB) ? 0 : bucket + 1;		// bucket full, linear probe
+		if( !(l_words[bucket<<1] & OVF_FLAG) ) atomic_or(&l_words[bucket<<1], OVF_FLAG);	// bucket full: flag it
+		bucket = (bucket + 1 == NB) ? 0 : bucket + 1;		// linear probe
 	}
 }
 
 // returns j with B^-j == value, or -1
-// Probes buckets from the home bucket until one has an empty lane (an insert would have stopped
-// there).  The SWAR test (x - LANE_ONES) & ~x & LANE_HIGH_BITS is nonzero iff some 16-bit lane of x
-// is zero: applied to bucket^fp_lanes it finds matching fingerprints, applied to the bucket it
-// finds empty lanes.  Fingerprint matches are confirmed with B_inv^j == value.
+// Probes buckets from the home bucket until one without the overflow flag (see Overflow flag above).
+// The SWAR test (x - LANE_ONES) & ~x & 0x8000.. is nonzero iff some 16-bit lane of x is zero (x below
+// 2^15 in every lane): applied to (bucket^fp_lanes) with the flag masked off it finds matching
+// fingerprints.  Fingerprint matches are confirmed with B_inv^j == value.
 STATIC_INLINE int hash_lookup(__local const ulong *l_buckets, __global const ushort *g_baby_idx, ulong value, ulong B_inv, ulong p, ulong pinv, ulong mont_one){
 	uint fp;
 	uint bucket = hash_position(value, &fp);
 	const ulong fp_lanes = (ulong)fp * LANE_ONES;		// fp copied into all 4 lanes
 	while(true){
 		const ulong bucket_val = l_buckets[bucket];
-		const ulong diff = bucket_val ^ fp_lanes;	// a lane is 0 where the fingerprint matches
-		if( (diff - LANE_ONES) & ~diff & LANE_HIGH_BITS ){
+		const ulong diff = (bucket_val ^ fp_lanes) & LANE_FP_BITS;	// a lane is 0 where the fingerprint matches
+		if( (diff - LANE_ONES) & ~diff & ~LANE_FP_BITS ){
 			// at least one lane might match, check each
 			for(uint lane = 0; lane < 4; ++lane){
-				if( ((bucket_val >> (lane<<4)) & 0xFFFFu) == fp ){
+				if( ((bucket_val >> (lane<<4)) & FP_MASK) == fp ){
 					const uint j = g_baby_idx[(bucket<<2) + lane];
 					if( powm(B_inv, j, p, pinv, mont_one) == value ) return (int)j;
 				}
 			}
 		}
-		if( (bucket_val - LANE_ONES) & ~bucket_val & LANE_HIGH_BITS ) return -1;	// bucket has an empty lane, not found
+		if( !(bucket_val & OVF_FLAG) ) return -1;	// bucket never overflowed: not found
 		bucket = (bucket + 1 == NB) ? 0 : bucket + 1;
 	}
 }

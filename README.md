@@ -157,8 +157,9 @@ work-group as (target, giant step) pairs: the S*M pairs are cut into LS equal co
 one per work-item, so a work-item does at most ceil(S*M/LS) giant steps for any S (a chunk that reaches
 the end of a target continues with the next one).  The pairs are counted in 32 bits, so the plan only
 uses an m with S*M < 2^31; the largest m always meets this for up to MAX_SEQUENCES sequences.
-The hash table uses buckets of four 16-bit fingerprints in local memory (one 8-byte read per lookup
-in the common case) with the 16-bit baby step index in global memory.  The table has 2048 buckets (16KB) and is kept at most
+The hash table uses buckets of four 15-bit fingerprints in local memory (one 8-byte read per lookup
+in the common case) with the 16-bit baby step index in global memory.  A bucket that an insert found
+full gets an overflow flag, and a lookup stops at the first bucket without one (linear probing).  The table has 2048 buckets (16KB) and is kept at most
 50% full, so up to 4096 baby steps per prime.  The program stops with an error if the device cannot
 give the giant kernel this table in local memory.  Every kernel is limited to 32KB of local memory.
 
