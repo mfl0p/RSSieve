@@ -57,8 +57,10 @@ one.  This is intended to keep the GPU busy between launches.
 
 Segments are queued in batches:
 
-* With the first segment of a batch the host also queues a non-blocking read of the GPU counters
-  (primes in the segment, the largest prime count, the factor count), with an event.
+* With the first segment of a batch the host also queues a command with an event.  When the -p
+  argument is below 2^32 this is a non-blocking read of the GPU counters (primes in the segment,
+  the largest prime count, the factor count).  When -p is 2^32 or above it is a marker, because on
+  Windows the read event caused high CPU usage.  The choice is made once for the whole run.
 * When the batch holds queue_target segments, the host waits on that event, that is until the
   batch's first segment has finished, so about queue_target-1 segments are still queued while it
   waits.  The wait polls the event every millisecond and sleeps in between, so a GPU run costs
@@ -72,8 +74,10 @@ Segments are queued in batches:
 The counters read with the event also guard the factor array: factors found since the last
 checkpoint stay on the GPU.  When a batch counter read shows that more than half of the array is
 used, a checkpoint is triggered.  The remaining space is intended to hold the factors from the
-segments still queued, but this is not a guaranteed bound.  A factor array overflow is detected
-and reported as an error.
+segments still queued, but this is not a guaranteed bound.  This check only runs when -p is below
+2^32.  With a marker there is no counter read, and the factor array is only bounded by the 1 minute
+checkpoint; factors are sparse at that size of p.  A factor array overflow is detected and reported
+as an error in either case.
 
 A checkpoint is made about every minute, or when the half-full factor array check triggers.  The
 host waits for the batch, then drains the queue (a marker command and a wait for it), reads the factors and the

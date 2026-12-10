@@ -1581,17 +1581,22 @@ void cl_sieve( oclDevice hardware, workStatus & st, searchData & sd ){
 
 	// Kernel queue limit and factor buffer guard.
 	// Segments are queued in batches.  After the first segment of a batch a non-blocking read of the
-	// GPU counters is queued with an event.  Once the batch holds queue_target segments the CPU
+	// GPU counters (or a marker, see below) is queued with an event.  Once the batch holds queue_target segments the CPU
 	// sleep-waits on that event, so about queue_target-1 segments (~0.1 second of GPU work) stay
 	// queued and the GPU never runs dry.  queue_target adapts to the measured segment time.
 	// The counters read by the event also give the factor count: a checkpoint is forced once the
 	// factor array is half full.  The half margin covers the ~0.1 second of segments still queued.
+	// When the -p argument is 2^32 or above the event is a marker instead of a read, and only the
+	// 1 minute checkpoint and the overflow check in getResults guard the factor array.
 	const double queue_seconds = 0.1;		// target depth of the kernel queue
-	const uint32_t queue_max = 1000;
+	const uint32_t queue_max = 100;
 	const uint32_t halfres = sd.numresults / 2;
 	cl_uint h_count[3] = {0, 0, 0};
 	cl_event batch_event = NULL;
-	bool batch_pending = false;			// counter read of the current batch not yet waited on
+	bool batch_pending = false;			// event of the current batch not yet waited on
+	// batch event type, fixed for the run by the -p argument: a counter read when pmin < 2^32,
+	// otherwise a marker (the read event causes high CPU usage on Windows)
+	const bool batch_has_read = (st.pmin < ((uint64_t)1 << 32));
 	uint32_t batch_segments = 0;			// segments queued in the current batch
 	uint32_t prev_batch_segments = 0;		// size of the previous batch
 	uint64_t batch_total_segments = 0;		// sum of the sizes of the batches waited on, for the average
@@ -1659,9 +1664,15 @@ void cl_sieve( oclDevice hardware, workStatus & st, searchData & sd ){
 
 		st.p = stop;
 
-		// first segment of a batch: queue the counter read whose event the CPU will wait on
+		// first segment of a batch: queue the event the CPU will wait on.
+		// With -p below 2^32 it is a counter read, which also gives the factor count for the half-full
+		// check.  With -p at 2^32 or above only a marker is queued, and the 1 minute checkpoint bounds
+		// the factor array.
 		if(!batch_pending){
-			batch_event = ocl_read_event(hardware, pd.d_primecount, 3*sizeof(cl_uint), h_count);
+			if(batch_has_read)
+				batch_event = ocl_read_event(hardware, pd.d_primecount, 3*sizeof(cl_uint), h_count);
+			else
+				batch_event = ocl_marker_event(hardware);
 			batch_pending = true;
 			batch_segments = 0;
 		}
@@ -1672,7 +1683,8 @@ void cl_sieve( oclDevice hardware, workStatus & st, searchData & sd ){
 		if(batch_segments >= queue_target){
 			waitOnEvent(hardware, batch_event);
 			batch_pending = false;
-			factors_half_full = (h_count[2] > halfres);
+			// h_count is only filled by a read: with markers it stays zero
+			factors_half_full = batch_has_read && (h_count[2] > halfres);
 
 			// Between the previous batch's first segment completing and this batch's first segment
 			// completing, the GPU ran exactly prev_batch_segments segments (the rest of the previous
@@ -1702,7 +1714,7 @@ void cl_sieve( oclDevice hardware, workStatus & st, searchData & sd ){
 			boinc_last = time_curr;
 		}
 
-		// checkpoint at 1 minute or when the factor array is half full
+		// checkpoint at 1 minute or when the factor array is half full (half-full is only known when -p < 2^32)
 		if( time_curr - ckpt_last > std::chrono::seconds(60) || factors_half_full ){
 			if(batch_pending){
 				waitOnEvent(hardware, batch_event);

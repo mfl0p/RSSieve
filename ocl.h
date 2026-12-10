@@ -85,6 +85,8 @@ void ocl_write(const oclDevice &dev, cl_mem buffer, size_t bytes, const void *ho
 void ocl_read(const oclDevice &dev, cl_mem buffer, size_t bytes, void *host, bool blocking = true);
 // queue a read and return its event (the caller waits on it and releases it)
 cl_event ocl_read_event(const oclDevice &dev, cl_mem buffer, size_t bytes, void *host);
+// queue a marker and return its event (the caller waits on it and releases it)
+cl_event ocl_marker_event(const oclDevice &dev);
 
 // release the queue and the context
 void ocl_release_device(oclDevice &dev);

@@ -228,6 +228,14 @@ cl_event ocl_read_event(const oclDevice &dev, cl_mem buffer, size_t bytes, void 
 	return ev;
 }
 
+cl_event ocl_marker_event(const oclDevice &dev){
+	cl_event ev;
+	// OpenCL 1.1 marker (CL_TARGET_OPENCL_VERSION 110): completes when every command queued before it has
+	const cl_int err = clEnqueueMarker(dev.queue, &ev);
+	ocl_check(err, "clEnqueueMarker");
+	return ev;
+}
+
 void ocl_release_device(oclDevice &dev){
 	if(dev.queue) clReleaseCommandQueue(dev.queue);
 	if(dev.context) clReleaseContext(dev.context);
