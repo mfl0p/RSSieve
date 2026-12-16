@@ -369,4 +369,25 @@ or
 </app_init_data>
 ```
 
+## License
 
+Copyright (C) 2026 Bryan Little
+
+RSSieve is free software: you can redistribute it and/or modify it under the terms of the GNU
+General Public License as published by the Free Software Foundation, either version 3 of the License,
+or (at your option) any later version.
+
+RSSieve is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even the
+implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public
+License in [COPYING](COPYING) for more details.
+
+### Third-party software
+
+These keep their own copyright and license:
+
+| | Copyright | License |
+|---|---|---|
+| sr5sieve, which RSSieve is adapted from | Geoffrey Reynolds | GNU GPL, version 2 or any later version |
+| BOINC libraries, linked into the program | University of California | GNU LGPL, version 3 or any later version ([text](licenses/LGPL-3.0.txt)) |
+| cl.h, cl_platform.h, cl_version.h | The Khronos Group Inc. | Apache License 2.0 ([text](licenses/Apache-2.0.txt)) |
+| cltoh.pl | Ken Brazier | Public domain |
