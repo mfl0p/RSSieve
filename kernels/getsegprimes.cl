@@ -1,5 +1,5 @@
 /*
-	Copyright (C) 2026 Bryan Little
+	Copyright (C) 2027 Bryan Little
 
 	This file is part of RSSieve.
 
@@ -73,7 +73,7 @@ STATIC_INLINE bool strong_prp_two(ulong N, ulong q, ulong one, ulong two, ulong 
 	ulong a = two;
   	/* r <-- a^d mod N, assuming d odd */
 	for(uint nb = 63 - lz; nb; --nb){
-		a = m_mul(a,a,N,q);
+		a = m_sqr(a, N, q);
 		if((long)s < 0){
 			a = add(a,a,N);
 		}
@@ -85,7 +85,7 @@ STATIC_INLINE bool strong_prp_two(ulong N, ulong q, ulong one, ulong two, ulong 
 	}
 	/* 0 < s < t cases for clause 2. */
 	for(int s = 1; s < t; ++s){
-		a = m_mul(a,a,N,q);
+		a = m_sqr(a, N, q);
 		if(a == nmo){
 	    		return true;
 		}

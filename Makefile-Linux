@@ -1,4 +1,4 @@
-# Copyright (C) 2026 Bryan Little
+# Copyright (C) 2027 Bryan Little
 #
 # This file is part of RSSieve.
 #
@@ -22,7 +22,7 @@ LD = $(CC)
 .SUFFIXES: .o .c .h .cl .cpp
 
 VERSION_MAJOR := 1
-VERSION_MINOR := 0
+VERSION_MINOR := 1
 date := $(shell date +%Y%m%d)
 
 APP = RSSieve-linux64-v$(VERSION_MAJOR).$(VERSION_MINOR)-$(date)

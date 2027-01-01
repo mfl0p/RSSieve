@@ -1,5 +1,5 @@
 /*
-	Copyright (C) 2026 Bryan Little
+	Copyright (C) 2027 Bryan Little
 
 	This file is part of RSSieve.
 
@@ -51,10 +51,17 @@
 
 	  setupprime	one work-item per prime.  Montgomery constants, T = b^E, the subgroup generators
 			g_i and their orders, d, the CRT coefficients and generators G_i, the subsequence
-			constants, b^NMIN, b^d and b^-d.
+			constants, b^NMIN, b^d and b^-d.  Written as a structure of arrays (see sinfo
+			below): the stores of a warp go to neighbouring words, and only the components
+			used are written.
 	  setupk	two (prime, k) pairs per work-item, prime-major, so neighbouring work-items share a
 			prime and its exponent E.  The pairs that pass the quadratic character test are
-			packed into a local list before the K'^E powmod, so it runs on full warps.
+			packed into a local list before the K'^E powmod, so it runs on full warps, and
+			the list is sorted by the primes' component counts and largest orders, so the
+			pairs of a warp have about the same discrete log and z_i work.
+			K'^E uses fixed 3-bit windows (powm_w3 in common.cl): its steps depend only on
+			the length of E, not on its bits, so lanes with different primes do not
+			diverge on every bit.
 			Residue class of the k and the number of its subsequences that have terms;
 			reserves that many target slots on the prime's counter S.
 	  setuprecord	one work-item per prime.  Gives the prime a block of S entries in the target pool,
@@ -91,6 +98,7 @@
 	                        common.cl and in the prec record), and 1 in montgomery form
 	  smooth_order          R, the product of the Mi
 	  cofactor              E = (p-1)/R
+	  (the per-prime values below are also the setup buffer fields SI_..., see sinfo)
 	  num_comp              the number of components used for this p (those with Mi > 1, in order of
 	                        q, so entry 0 is always q = 2)
 	  comp_modulus[c]       Mi, the largest power of q (capped) that divides p-1
@@ -123,32 +131,44 @@
 //   comp_qinv[c]       q^-1 mod 2^64 (odd q)
 //   comp_qlim[c]       floor((2^64-1)/q): x is a multiple of odd q iff x*q^-1 <= comp_qlim
 
-// per-prime setup data, written by setupprime, read by setupk, setuprecord and setuptargets.  Must match sinfo in cl_sieve.h
-typedef struct {
-	ulong p, pinv, mont_one;
-	ulong r_squared;			// 2^128 mod p, m_mul(x, r_squared) puts x in montgomery form
-	ulong mont_base;			// b
-	ulong cofactor;				// E (not montgomery, an exponent)
-	ulong base_to_nmin;			// b^NMIN
-	ulong class_base;			// b^d
-	ulong class_base_inv;			// b^-d
-	ulong smooth_order;			// R
-	ulong comp_generator[MAX_ACTIVE_COMPONENTS];	// G_i = g_i^(c_i mod o_i)
-	ulong comp_exp[MAX_ACTIVE_COMPONENTS];		// R/Mi
-	uint class_mod;				// d, 0 marks a prime that is not used (p | b or composite)
-	uint num_comp;				// components used, entry 0 is q = 2
-	uint memb_mask;				// bit i: o_i < Mi, setupk checks z_i^o_i == 1
-	uint n_sub;				// D/d
-	uint cls_mod;				// G = gcd(D,720)
-	uint cls_off;				// divoff[G], first bit of the classes mod G in a k's class bitmap
-	uint res_step;				// d mod G, the step of the class mod G from one subsequence to the next
-	uint nmin_mod_cls;			// NMIN mod G
-	uint nmin_neg_mod_d;			// (-NMIN) mod d, the start of the sum that gives hoff
-	uint pad;
-	uint comp_modulus[MAX_ACTIVE_COMPONENTS];	// Mi
-	uint comp_order[MAX_ACTIVE_COMPONENTS];		// o_i
-	uint comp_crt[MAX_ACTIVE_COMPONENTS];		// c_i = d/o_i
-} sinfo;
+// Per-prime setup data, written by setupprime, read by setupk, setuprecord and setuptargets.
+// A structure of arrays in the setup buffer: field f of prime i is entry i of the field's array of
+// PSIZE entries, so the work-items of a warp (neighbouring primes) write and read neighbouring words
+// instead of one 568-byte record each.  First the 64-bit fields, then the 32-bit ones; the buffer
+// holds PSIZE times sizeof(sinfo) of cl_sieve.h (the same fields: keep the two lists in step).
+// SI_U64(f, i) and SI_U32(f, i) are entry i of the field with index f (an lvalue).  A component field
+// takes the component: SI_COMP_ORDER + c.  Only components below num_comp are written and read.
+//   ulong fields (index)
+#define SI_P			0
+#define SI_PINV			1
+#define SI_MONT_ONE		2
+#define SI_R_SQUARED		3	// 2^128 mod p, m_mul(x, r_squared) puts x in montgomery form
+#define SI_MONT_BASE		4	// b
+#define SI_COFACTOR		5	// E (not montgomery, an exponent)
+#define SI_BASE_TO_NMIN		6	// b^NMIN
+#define SI_CLASS_BASE		7	// b^d
+#define SI_CLASS_BASE_INV	8	// b^-d
+#define SI_SMOOTH_ORDER		9	// R
+#define SI_COMP_GENERATOR	10	// + c: G_i = g_i^(c_i mod o_i)
+#define SI_COMP_EXP		(10 + MAX_ACTIVE_COMPONENTS)	// + c: R/Mi
+#define SI_ULONGS		(10 + 2*MAX_ACTIVE_COMPONENTS)
+//   uint fields (index)
+#define SI_CLASS_MOD		0	// d, 0 marks a prime that is not used (p | b or composite)
+#define SI_NUM_COMP		1	// components used, entry 0 is q = 2
+#define SI_MEMB_MASK		2	// bit i: o_i < Mi, setupk checks z_i^o_i == 1
+#define SI_N_SUB		3	// D/d
+#define SI_CLS_MOD		4	// G = gcd(D,720)
+#define SI_CLS_OFF		5	// divoff[G], first bit of the classes mod G in a k's class bitmap
+#define SI_RES_STEP		6	// d mod G, the step of the class mod G from one subsequence to the next
+#define SI_NMIN_MOD_CLS		7	// NMIN mod G
+#define SI_NMIN_NEG_MOD_D	8	// (-NMIN) mod d, the start of the sum that gives hoff
+#define SI_SORT_KEY		9	// setupk's list order, see setupk_sort_key
+#define SI_COMP_MODULUS		10	// + c: Mi
+#define SI_COMP_ORDER		(10 + MAX_ACTIVE_COMPONENTS)	// + c: o_i
+#define SI_COMP_CRT		(10 + 2*MAX_ACTIVE_COMPONENTS)	// + c: c_i = d/o_i
+#define SI_UINTS		(10 + 3*MAX_ACTIVE_COMPONENTS)
+#define SI_U64(f, i)	(g_setup[(size_t)(f) * PSIZE + (i)])
+#define SI_U32(f, i)	(((__global uint *)(g_setup + (size_t)SI_ULONGS * PSIZE))[(size_t)(f) * PSIZE + (i)])
 
 
 // a * b mod p, a in montgomery form.  BASE is a compile time constant: bases 2, 3 and 5 use an
@@ -177,7 +197,7 @@ STATIC_INLINE ulong base_pow(ulong e, ulong p, ulong pinv, ulong mont_one, ulong
 	ulong s = (e << lz) << 1;		// the bits after the leading one, left aligned
 	ulong a = mont_base;
 	for(uint nb = 63 - lz; nb; --nb){
-		a = m_mul(a, a, p, pinv);
+		a = m_sqr(a, p, pinv);
 		if((long)s < 0) a = mul_by_base(a, p, pinv, mont_base);
 		s <<= 1;
 	}
@@ -256,6 +276,18 @@ STATIC_INLINE int kprime_character(uint k_idx, ulong k_abs_mod_p, int k_signed, 
 }
 
 
+// setupk's phase 2 work of a pair grows with the number of components (their z_i powmods and checks)
+// and with the largest order (its discrete log takes up to o_i steps).  setupk sorts its list by
+// this key, 64 classes of the two, so that the pairs a warp runs together take about the same
+// number of steps (a warp runs each loop as long as its longest lane).  Only the order changes.
+STATIC_INLINE uint setupk_sort_key(uint num_comp, uint max_order){
+	const uint nc = min(num_comp, 8u);			// 1..8
+	const uint oc = (max_order <= 2) ? 0 : (max_order <= 4) ? 1 : (max_order <= 8) ? 2 : (max_order <= 16) ? 3
+		      : (max_order <= 32) ? 4 : (max_order <= 48) ? 5 : (max_order <= 72) ? 6 : 7;
+	return (nc - 1) * 8 + oc;
+}
+#define SETUPK_SORT_KEYS 64
+
 /*
 	setupprime: one work-item per prime
 
@@ -269,7 +301,7 @@ STATIC_INLINE int kprime_character(uint k_idx, ulong k_abs_mod_p, int k_signed, 
 __kernel void setupprime(
 				__global const ulong4 * g_primes,
 				__global uint * g_primecount,
-				__global sinfo * g_setup,
+				__global ulong * g_setup,
 				__global uint * g_num_survivors,
 				__global ulong * g_prime_total ) {
 
@@ -299,24 +331,18 @@ __kernel void setupprime(
 	// p | BASE has no solutions.  Only p <= BASE (< 2^31) can divide it, so the modulo is 32-bit:
 	// a 64-bit modulo by a variable is a slow software routine on GPUs.  p is odd: -p is at least 3.
 	if( p <= BASE && (BASE % (uint)p) == 0 ){
-		g_setup[prime_idx].class_mod = 0;
+		SI_U32(SI_CLASS_MOD, prime_idx) = 0;
 		return;
 	}
-
-	sinfo si;
-	si.p = p;
-	si.pinv = pinv;
-	si.mont_one = mont_one;
 
 	// montgomery R^2 = 2^128 mod p, used to convert ordinary values into montgomery form
 	// (m_mul(x, r_squared) = x * 2^64 mod p)
 	const ulong mont_four = add(prime_data.s3, prime_data.s3, p);
-	ulong r_squared = m_mul(mont_four, mont_four, p, pinv);
-	r_squared = m_mul(r_squared, r_squared, p, pinv);
-	r_squared = m_mul(r_squared, r_squared, p, pinv);
-	r_squared = m_mul(r_squared, r_squared, p, pinv);
-	r_squared = m_mul(r_squared, r_squared, p, pinv);	// 4^{2^5} = 2^64
-	si.r_squared = r_squared;
+	ulong r_squared = m_sqr(mont_four, p, pinv);
+	r_squared = m_sqr(r_squared, p, pinv);
+	r_squared = m_sqr(r_squared, p, pinv);
+	r_squared = m_sqr(r_squared, p, pinv);
+	r_squared = m_sqr(r_squared, p, pinv);	// 4^{2^5} = 2^64
 	// montgomerized base b.  Small bases are built from montgomery 1, 2 and 4 with adds, no multiply.
 #if BASE == 2
 	const ulong mont_base = prime_data.s3;				// montgomerized 2
@@ -327,7 +353,6 @@ __kernel void setupprime(
 #else
 	const ulong mont_base = m_mul((ulong)BASE, r_squared, p, pinv);	// BASE * 2^64 mod p (BASE < 2^64, r_squared < p, so no reduction of BASE is needed)
 #endif
-	si.mont_base = mont_base;
 
 	// residue components: Mi = the largest power of q (capped) dividing p-1.  Dividing each Mi out of
 	// p-1 leaves E = (p-1)/R.  q = 2 always divides p-1, so it is entry 0.
@@ -335,11 +360,12 @@ __kernel void setupprime(
 	ulong smooth_order = 1;			// R = prod(Mi)
 	uint num_comp = 0;
 	uint comp_q[MAX_ACTIVE_COMPONENTS];
+	uint comp_modulus[MAX_ACTIVE_COMPONENTS];
 	{
 		uint twos = 0;
 		while(twos < 6 && (1u << (twos+1)) <= comp_max_power[0] && !((cofactor >> twos) & 1)) ++twos;
 		cofactor >>= twos;
-		si.comp_modulus[0] = 1u << twos;
+		comp_modulus[0] = 1u << twos;
 		comp_q[0] = 2;
 		smooth_order = 1u << twos;
 		num_comp = 1;
@@ -353,18 +379,11 @@ __kernel void setupprime(
 			modulus *= q_comp;
 		}
 		if(modulus > 1){
-			si.comp_modulus[num_comp] = modulus;
+			comp_modulus[num_comp] = modulus;
 			comp_q[num_comp] = q_comp;
 			smooth_order *= modulus;
 			++num_comp;
 		}
-	}
-	si.smooth_order = smooth_order;
-	si.cofactor = cofactor;			// E
-	for(uint c = 0; c < num_comp; ++c){
-		ulong e = 1;			// R/Mi, the product of the other Mi
-		for(uint c2 = 0; c2 < num_comp; ++c2) if(c2 != c) e *= si.comp_modulus[c2];
-		si.comp_exp[c] = e;
 	}
 
 	// T = b^E, then for each component:  g_i = T^(R/Mi) is a Mi-th root of unity, and its order o_i
@@ -376,12 +395,18 @@ __kernel void setupprime(
 	// For prime p, g_i^Mi = b^(p-1) = 1, so 1 is reached within log_q(Mi) steps.  If it is not,
 	// p is composite (b^(p-1) != 1): skip it, like p | b.  Every loop here and in setupk must stay
 	// bounded for composite p, where the group of units is not cyclic.
+	// The components kept are written to the setup buffer as they are found (slot used), g_i and o_i
+	// also to comp_gen and comp_ord for the CRT step below.
 	const ulong base_to_E = base_pow(cofactor, p, pinv, mont_one, mont_base);
 	uint class_mod = 1, class_mod_720 = 1, used = 0, memb_mask = 0;
+	ulong comp_gen[MAX_ACTIVE_COMPONENTS];
+	uint comp_ord[MAX_ACTIVE_COMPONENTS];
 	for(uint c = 0; c < num_comp; ++c){
-		const uint modulus = si.comp_modulus[c];
+		const uint modulus = comp_modulus[c];
 		const uint q_comp = comp_q[c];
-		const ulong generator = powm(base_to_E, si.comp_exp[c], p, pinv, mont_one);
+		ulong comp_exp = 1;		// R/Mi, the product of the other Mi
+		for(uint c2 = 0; c2 < num_comp; ++c2) if(c2 != c) comp_exp *= comp_modulus[c2];
+		const ulong generator = powm(base_to_E, comp_exp, p, pinv, mont_one);
 		uint order = 1;
 		ulong probe = generator;
 		while(probe != mont_one && order < modulus){
@@ -389,14 +414,15 @@ __kernel void setupprime(
 			order *= q_comp;
 		}
 		if(probe != mont_one){
-			g_setup[prime_idx].class_mod = 0;	// composite p, not used
+			SI_U32(SI_CLASS_MOD, prime_idx) = 0;	// composite p, not used
 			return;
 		}
 		if(c && (ulong)class_mod * order * QSUB > (1ul << 31)) continue;	// left out, D must fit 32 bits
-		si.comp_modulus[used] = modulus;
-		si.comp_exp[used] = si.comp_exp[c];
-		si.comp_generator[used] = generator;	// g_i, replaced by G_i below once d is known
-		si.comp_order[used] = order;
+		SI_U32(SI_COMP_MODULUS + used, prime_idx) = modulus;
+		SI_U64(SI_COMP_EXP + used, prime_idx) = comp_exp;
+		SI_U32(SI_COMP_ORDER + used, prime_idx) = order;
+		comp_gen[used] = generator;		// g_i, G_i is written below once d is known
+		comp_ord[used] = order;
 		if(order < modulus) memb_mask |= 1u << used;
 		++used;
 		class_mod *= order;
@@ -404,34 +430,22 @@ __kernel void setupprime(
 		const uint cls_power = (q_comp == 2) ? 16 : (q_comp == 3) ? 9 : (q_comp == 5) ? 5 : 1;
 		class_mod_720 *= (order < cls_power) ? order : cls_power;
 	}
-	si.num_comp = used;
-	si.class_mod = class_mod;
-	si.memb_mask = memb_mask;
-	si.pad = 0;
 
 	// CRT: with c_i = d/o_i and G_i = g_i^(c_i mod o_i), z_i = g_i^s = G_i^t gives s == t*c_i (mod o_i).
 	// n == -s (mod o_i) and n == 0 mod the other o_j are met by c_i*x_i with x_i == -t (mod o_i), so
 	// h = sum c_i*((o_i - t) mod o_i) mod d.  c_i mod o_i is invertible (the o_j are coprime), so G_i
 	// also has order o_i and the discrete log stays below o_i.
 	for(uint c = 0; c < used; ++c){
-		const uint order = si.comp_order[c];
+		const uint order = comp_ord[c];
 		const uint crt = class_mod / order;
-		si.comp_crt[c] = crt;
-		if(order > 1) si.comp_generator[c] = powm(si.comp_generator[c], crt % order, p, pinv, mont_one);
+		SI_U32(SI_COMP_CRT + c, prime_idx) = crt;
+		SI_U64(SI_COMP_GENERATOR + c, prime_idx) = (order > 1) ? powm(comp_gen[c], crt % order, p, pinv, mont_one) : comp_gen[c];
 	}
 
 	// subsequence constants, the same for every k of this prime
 	const uint n_sub = QSUB / gcd32(class_mod, QSUB);			// D/d
 	const uint cls_mod = class_mod_720 / gcd32(class_mod_720, QSUB) * QSUB;	// G = lcm(gcd(d,720), QSUB)
-	si.n_sub = n_sub;
-	si.cls_mod = cls_mod;
-	si.cls_off = divoff[cls_mod];
-	si.res_step = class_mod % cls_mod;
-	si.nmin_mod_cls = NMIN % cls_mod;
-	{
-		const uint r = NMIN % class_mod;
-		si.nmin_neg_mod_d = r ? class_mod - r : 0;
-	}
+	const uint nmin_mod_d = NMIN % class_mod;
 
 	// b^-1 = (1 + j*p)/b with j == -p^-1 (mod b): 1 + j*p is a multiple of b and (1 + j*p)/b < p.
 	// Written as j*(p/b) + (j*(p mod b) + 1)/b to stay in 64 bits.
@@ -440,11 +454,30 @@ __kernel void setupprime(
 	const ulong base_inv = (ulong)j_inv * (p / BASE) + ((ulong)j_inv * p_mod_base + 1) / BASE;
 	const ulong mont_base_inv = m_mul(base_inv, r_squared, p, pinv);
 
-	si.base_to_nmin = base_pow(NMIN, p, pinv, mont_one, mont_base);		// b^NMIN
-	si.class_base = base_pow(class_mod, p, pinv, mont_one, mont_base);		// b^d
-	si.class_base_inv = powm(mont_base_inv, class_mod, p, pinv, mont_one);	// b^-d
-
-	g_setup[prime_idx] = si;
+	SI_U64(SI_P, prime_idx) = p;
+	SI_U64(SI_PINV, prime_idx) = pinv;
+	SI_U64(SI_MONT_ONE, prime_idx) = mont_one;
+	SI_U64(SI_R_SQUARED, prime_idx) = r_squared;
+	SI_U64(SI_MONT_BASE, prime_idx) = mont_base;
+	SI_U64(SI_COFACTOR, prime_idx) = cofactor;			// E
+	SI_U64(SI_SMOOTH_ORDER, prime_idx) = smooth_order;
+	SI_U64(SI_BASE_TO_NMIN, prime_idx) = base_pow(NMIN, p, pinv, mont_one, mont_base);		// b^NMIN
+	SI_U64(SI_CLASS_BASE, prime_idx) = base_pow(class_mod, p, pinv, mont_one, mont_base);	// b^d
+	SI_U64(SI_CLASS_BASE_INV, prime_idx) = powm(mont_base_inv, class_mod, p, pinv, mont_one);	// b^-d
+	SI_U32(SI_CLASS_MOD, prime_idx) = class_mod;
+	SI_U32(SI_NUM_COMP, prime_idx) = used;
+	SI_U32(SI_MEMB_MASK, prime_idx) = memb_mask;
+	SI_U32(SI_N_SUB, prime_idx) = n_sub;
+	SI_U32(SI_CLS_MOD, prime_idx) = cls_mod;
+	SI_U32(SI_CLS_OFF, prime_idx) = divoff[cls_mod];
+	SI_U32(SI_RES_STEP, prime_idx) = class_mod % cls_mod;
+	SI_U32(SI_NMIN_MOD_CLS, prime_idx) = NMIN % cls_mod;
+	SI_U32(SI_NMIN_NEG_MOD_D, prime_idx) = nmin_mod_d ? class_mod - nmin_mod_d : 0;
+	{
+		uint max_order = 0;
+		for(uint c = 0; c < used; ++c) max_order = max(max_order, comp_ord[c]);
+		SI_U32(SI_SORT_KEY, prime_idx) = setupk_sort_key(used, max_order);
+	}
 }
 
 
@@ -461,9 +494,10 @@ __kernel void setupprime(
 // QSUB = 1 is the plain class density check (one subsequence, G = gcd(d,720)).
 
 // res_0 = (NMIN + hoff) mod G
-STATIC_INLINE uint subseq_res0(__global const sinfo *si, uint class_offset){
-	uint res = class_offset % si->cls_mod + si->nmin_mod_cls;
-	return (res >= si->cls_mod) ? res - si->cls_mod : res;
+STATIC_INLINE uint subseq_res0(__global const ulong *g_setup, uint prime_idx, uint class_offset){
+	const uint cls_mod = SI_U32(SI_CLS_MOD, prime_idx);
+	uint res = class_offset % cls_mod + SI_U32(SI_NMIN_MOD_CLS, prime_idx);
+	return (res >= cls_mod) ? res - cls_mod : res;
 }
 
 /*
@@ -504,12 +538,11 @@ STATIC_INLINE uint subseq_res0(__global const sinfo *si, uint class_offset){
 // (K'/p) = 1, and if (b/p) = -1 then (K'/p) gives the parity of n, which must still have terms.
 // Everything rejected here would be rejected by the residue class and subsequence checks, only at the
 // cost of the powmod.
-STATIC_INLINE uint setupk_char(uint pair, uint prime_idx, __global const sinfo *g_setup,
+STATIC_INLINE uint setupk_char(uint pair, uint prime_idx, __global const ulong *g_setup,
 		 __global const uint *g_class_bits, __global const uint *g_lsym, ulong *check){
 	const uint k_idx = pair - prime_idx * KCOUNT;
-	__global const sinfo *si = &g_setup[prime_idx];
-	if(!si->class_mod) return KCNT_NONE;	// prime not used
-	const ulong p = si->p;
+	if(!SI_U32(SI_CLASS_MOD, prime_idx)) return KCNT_NONE;	// prime not used
+	const ulong p = SI_U64(SI_P, prime_idx);
 	if(k_idx == 0) *check += ck_mix(p);	// checksum: every prime that is searched, once
 	const int k_signed = klist[k_idx];
 	const uint k_abs = (uint)((k_signed < 0) ? -k_signed : k_signed);
@@ -517,7 +550,7 @@ STATIC_INLINE uint setupk_char(uint pair, uint prime_idx, __global const sinfo *
 	const ulong k_abs_mod_p = (p > k_abs) ? (ulong)k_abs : (ulong)k_abs % p;
 	if(!k_abs_mod_p) return KCNT_NONE;	// p | k, no solutions
 	const int character = kprime_character(k_idx, k_abs_mod_p, k_signed, p, g_lsym);
-	if(si->comp_order[0] < si->comp_modulus[0]){
+	if(SI_U32(SI_COMP_ORDER + 0, prime_idx) < SI_U32(SI_COMP_MODULUS + 0, prime_idx)){
 		if(character < 0) return KCNT_NONE;		// b is a QR, K' is not
 	}
 	else{
@@ -536,7 +569,7 @@ STATIC_INLINE uint2 kcnt_none(void){
 }
 
 // Phase 1 for one pair: setupk_char, and KCNT_NONE into g_kcnt if the pair is rejected.
-STATIC_INLINE uint setupk_test(uint pair, uint prime_count, __global const sinfo *g_setup, __global uint2 *g_kcnt,
+STATIC_INLINE uint setupk_test(uint pair, uint prime_count, __global const ulong *g_setup, __global uint2 *g_kcnt,
 		 __global const uint *g_class_bits, __global const uint *g_lsym, ulong *check){
 	const uint prime_idx = pair / KCOUNT;
 	if(prime_idx >= prime_count) return KCNT_NONE;
@@ -548,22 +581,21 @@ STATIC_INLINE uint setupk_test(uint pair, uint prime_count, __global const sinfo
 // Phase 2 for one list entry: residue class n == h (mod d) of the k, its subsequences that have
 // terms, and the reservation of their target slots.  Returns the pair's g_kcnt entry (kcnt_none() if
 // the k has no targets), which the caller writes.
-STATIC_INLINE uint2 setupk_class(uint entry, __global const sinfo *g_setup, __global uint *g_num_survivors,
+STATIC_INLINE uint2 setupk_class(uint entry, __global const ulong *g_setup, __global uint *g_num_survivors,
 		  __global const uint *g_class_bits, ulong *check){
 	const uint pair = entry & ~SETUPK_CHAR_POS;
 	const uint prime_idx = pair / KCOUNT;
 	const uint k_idx = pair - prime_idx * KCOUNT;
-	__global const sinfo *si = &g_setup[prime_idx];
-	const uint class_mod = si->class_mod;
-	const ulong p = si->p, pinv = si->pinv, mont_one = si->mont_one;
-	const ulong smooth_order = si->smooth_order;
+	const uint class_mod = SI_U32(SI_CLASS_MOD, prime_idx);
+	const ulong p = SI_U64(SI_P, prime_idx), pinv = SI_U64(SI_PINV, prime_idx), mont_one = SI_U64(SI_MONT_ONE, prime_idx);
+	const ulong smooth_order = SI_U64(SI_SMOOTH_ORDER, prime_idx);
 
 	// K' = -c*k.  c=+1 (k_signed>0) -> K' = -k ; c=-1 (k_signed<0) -> K' = k
 	const int k_signed = klist[k_idx];
 	const uint k_abs = (uint)((k_signed < 0) ? -k_signed : k_signed);
 	const ulong k_abs_mod_p = (p > k_abs) ? (ulong)k_abs : (ulong)k_abs % p;
 	const ulong kprime = (k_signed > 0) ? p - k_abs_mod_p : k_abs_mod_p;
-	const ulong kprime_mont = m_mul(kprime, si->r_squared, p, pinv);
+	const ulong kprime_mont = m_mul(kprime, SI_U64(SI_R_SQUARED, prime_idx), p, pinv);
 
 	// z = K'^E.  When R == 2 only the quadratic character of K' is needed, z = (K'/p) (for prime p,
 	// by Euler's criterion; for a composite p the table's Jacobi symbol is used all the same).
@@ -572,21 +604,21 @@ STATIC_INLINE uint2 setupk_class(uint entry, __global const sinfo *g_setup, __gl
 		kprime_pow_E = (entry & SETUPK_CHAR_POS) ? mont_one : p - mont_one;
 	}
 	else{
-		kprime_pow_E = powm(kprime_mont, si->cofactor, p, pinv, mont_one);
+		kprime_pow_E = powm_w3(kprime_mont, SI_U64(SI_COFACTOR, prime_idx), p, pinv, mont_one);
 	}
 	// checksum: z = K'^E of every (prime, k) pair that passed the quadratic character test
 	*check += ck_mix(kprime_pow_E + p + ((ulong)k_idx << 48));
 
 	// hoff = (h - NMIN) mod d, built up as (-NMIN) + sum c_i*x_i mod d (see setupprime).  Each term is
 	// below d and so is the sum before the subtract, and 2d <= 2^32.
-	uint class_offset = si->nmin_neg_mod_d;
-	const uint num_comp = si->num_comp;
-	const uint memb_mask = si->memb_mask;
+	uint class_offset = SI_U32(SI_NMIN_NEG_MOD_D, prime_idx);
+	const uint num_comp = SI_U32(SI_NUM_COMP, prime_idx);
+	const uint memb_mask = SI_U32(SI_MEMB_MASK, prime_idx);
 	for(uint c = 0; c < num_comp; ++c){
-		const ulong comp_exp = si->comp_exp[c];
+		const ulong comp_exp = SI_U64(SI_COMP_EXP + c, prime_idx);
 		const ulong z_comp = (comp_exp == 1) ? kprime_pow_E
 					: powm(kprime_pow_E, comp_exp, p, pinv, mont_one);	// z_i = z^(R/Mi)
-		const uint comp_order = si->comp_order[c];
+		const uint comp_order = SI_U32(SI_COMP_ORDER + c, prime_idx);
 		if(comp_order == 1){
 			// b is a Mi-th power residue, K' must be too
 			if(z_comp != mont_one) return kcnt_none();
@@ -598,7 +630,7 @@ STATIC_INLINE uint2 setupk_class(uint entry, __global const sinfo *g_setup, __gl
 		// discrete log: step G_i until it reaches z_i, t < o_i <= max(64, COMP_MAX_PRIME).
 		// Bounded: for composite p (a base 2 strong pseudoprime from getsegprimes) z_i may not be a
 		// power of G_i, and then it is never reached.  Then this k has no class.
-		const ulong generator = si->comp_generator[c];
+		const ulong generator = SI_U64(SI_COMP_GENERATOR + c, prime_idx);
 		ulong gen_power = mont_one;
 		uint t = 0;
 		while(t < comp_order && gen_power != z_comp){
@@ -608,7 +640,7 @@ STATIC_INLINE uint2 setupk_class(uint entry, __global const sinfo *g_setup, __gl
 		if(t == comp_order) return kcnt_none();		// not a power of G_i: only possible for composite p
 		// K'*b^n == 1 needs n == -s (mod o_i), s = t*c_i: the term c_i*((o_i - t) mod o_i) of h
 		if(t){
-			class_offset += si->comp_crt[c] * (comp_order - t);
+			class_offset += SI_U32(SI_COMP_CRT + c, prime_idx) * (comp_order - t);
 			if(class_offset >= class_mod) class_offset -= class_mod;
 		}
 	}
@@ -618,9 +650,9 @@ STATIC_INLINE uint2 setupk_class(uint entry, __global const sinfo *g_setup, __gl
 
 	// count the subsequences first, to reserve their slots with one atomic
 	__global const uint *cls = g_class_bits + k_idx*CLSW;
-	const uint n_sub = si->n_sub, cls_mod = si->cls_mod, cls_off = si->cls_off, res_step = si->res_step;
+	const uint n_sub = SI_U32(SI_N_SUB, prime_idx), cls_mod = SI_U32(SI_CLS_MOD, prime_idx), cls_off = SI_U32(SI_CLS_OFF, prime_idx), res_step = SI_U32(SI_RES_STEP, prime_idx);
 	uint count = 0;
-	uint res = subseq_res0(si, class_offset);
+	uint res = subseq_res0(g_setup, prime_idx, class_offset);
 	for(uint j = 0, hoff = class_offset; j < n_sub && hoff <= NMAX - NMIN; ++j, hoff += class_mod){
 		const uint bit = cls_off + res;
 		count += (cls[bit >> 5] >> (bit & 31)) & 1;
@@ -636,7 +668,7 @@ STATIC_INLINE uint2 setupk_class(uint entry, __global const sinfo *g_setup, __gl
 
 __kernel void setupk(
 				__global uint * g_primecount,
-				__global const sinfo * g_setup,
+				__global const ulong * g_setup,
 				__global uint * g_num_survivors,
 				__global uint2 * g_kcnt,
 				__global const uint * g_class_bits,
@@ -644,6 +676,8 @@ __kernel void setupk(
 				__global uint * g_check ) {
 
 	LOCAL uint l_list[SETUPK_PAIRS * SETUPK_MAX_LS];	// pairs that need the powmod
+	LOCAL uint l_sorted[SETUPK_PAIRS * SETUPK_MAX_LS];	// the same, by sort key
+	LOCAL uint l_key_pos[SETUPK_SORT_KEYS];			// pairs per key, then the first position of each key
 	LOCAL uint l_count;
 	LOCAL uint l_check[2];					// this work-group's checksum {lo, hi}
 	ulong check = 0;					// this work-item's checksum
@@ -654,6 +688,7 @@ __kernel void setupk(
 	const uint prime_count = min(g_primecount[0], (uint)PSIZE);
 
 	if(lid == 0){ l_count = 0; l_check[0] = 0; l_check[1] = 0; }
+	for(uint k = lid; k < SETUPK_SORT_KEYS; k += ls) l_key_pos[k] = 0;
 	barrier(CLK_LOCAL_MEM_FENCE);
 
 	// phase 1: pairs first_pair + lid, + ls, ...  No return before the barrier.
@@ -663,10 +698,32 @@ __kernel void setupk(
 	}
 	barrier(CLK_LOCAL_MEM_FENCE);		// orders l_list and l_count only: no g_kcnt entry is written in both phases
 
-	// phase 2: the packed list
+	// the list sorted by the primes' sort keys (counting sort, the order within a key is arbitrary):
+	// work-item lid has entries lid and lid+ls (count <= SETUPK_PAIRS*ls)
 	const uint count = l_count;
+	uint key[SETUPK_PAIRS], rank[SETUPK_PAIRS];
+	for(uint i = 0; i < SETUPK_PAIRS; ++i){
+		const uint e = lid + i*ls;
+		if(e < count){
+			key[i] = SI_U32(SI_SORT_KEY, (l_list[e] & ~SETUPK_CHAR_POS) / KCOUNT);
+			rank[i] = atomic_inc(&l_key_pos[key[i]]);
+		}
+	}
+	barrier(CLK_LOCAL_MEM_FENCE);
+	if(lid == 0){
+		uint sum = 0;
+		for(uint k = 0; k < SETUPK_SORT_KEYS; ++k){ const uint c = l_key_pos[k]; l_key_pos[k] = sum; sum += c; }
+	}
+	barrier(CLK_LOCAL_MEM_FENCE);
+	for(uint i = 0; i < SETUPK_PAIRS; ++i){
+		const uint e = lid + i*ls;
+		if(e < count) l_sorted[l_key_pos[key[i]] + rank[i]] = l_list[e];
+	}
+	barrier(CLK_LOCAL_MEM_FENCE);
+
+	// phase 2: the sorted list
 	for(uint i = lid; i < count; i += ls){
-		const uint entry = l_list[i];
+		const uint entry = l_sorted[i];
 		g_kcnt[entry & ~SETUPK_CHAR_POS] = setupk_class(entry, g_setup, g_num_survivors, g_class_bits, &check);
 	}
 
@@ -698,15 +755,14 @@ __kernel void setupk(
 #define SETUPT_PAIRS 4			// (prime, k) pairs tested per work-item: about 0.85 have targets per work-item
 
 // Writes the targets of one pair that has them (and a prime record)
-STATIC_INLINE void setuptargets_pair(uint pair, __global const sinfo *g_setup, __global const uint2 *g_kcnt,
+STATIC_INLINE void setuptargets_pair(uint pair, __global const ulong *g_setup, __global const uint2 *g_kcnt,
 		       __global const uint *g_tbase, __global kd *g_kd, __global const uint *g_class_bits){
 	const uint prime_idx = pair / KCOUNT;
 	const uint k_idx = pair - prime_idx * KCOUNT;
 	const uint2 e = g_kcnt[pair];
 	const uint tbase = g_tbase[prime_idx];
 
-	__global const sinfo *si = &g_setup[prime_idx];
-	const ulong p = si->p, pinv = si->pinv, mont_one = si->mont_one;
+	const ulong p = SI_U64(SI_P, prime_idx), pinv = SI_U64(SI_PINV, prime_idx), mont_one = SI_U64(SI_MONT_ONE, prime_idx);
 	const uint class_offset = e.x;
 	uint slot = tbase + e.y;
 
@@ -715,15 +771,15 @@ STATIC_INLINE void setuptargets_pair(uint pair, __global const sinfo *g_setup, _
 	const uint k_abs = (uint)((k_signed < 0) ? -k_signed : k_signed);
 	const ulong k_abs_mod_p = (p > k_abs) ? (ulong)k_abs : (ulong)k_abs % p;
 	const ulong kprime = (k_signed > 0) ? p - k_abs_mod_p : k_abs_mod_p;
-	const ulong kprime_mont = m_mul(kprime, si->r_squared, p, pinv);
+	const ulong kprime_mont = m_mul(kprime, SI_U64(SI_R_SQUARED, prime_idx), p, pinv);
 
 	__global const uint *cls = g_class_bits + k_idx*CLSW;
-	const uint class_mod = si->class_mod;
-	const uint n_sub = si->n_sub, cls_mod = si->cls_mod, cls_off = si->cls_off, res_step = si->res_step;
+	const uint class_mod = SI_U32(SI_CLASS_MOD, prime_idx);
+	const uint n_sub = SI_U32(SI_N_SUB, prime_idx), cls_mod = SI_U32(SI_CLS_MOD, prime_idx), cls_off = SI_U32(SI_CLS_OFF, prime_idx), res_step = SI_U32(SI_RES_STEP, prime_idx);
 
 	// the k's last kept subsequence, with bit tests only (the k has at least one, setupk counted it):
 	// the b^d steps below stop there instead of running through every subsequence
-	const uint res0 = subseq_res0(si, class_offset);
+	const uint res0 = subseq_res0(g_setup, prime_idx, class_offset);
 	uint last_j = 0;
 	{
 		uint res = res0;
@@ -736,8 +792,8 @@ STATIC_INLINE void setuptargets_pair(uint pair, __global const sinfo *g_setup, _
 	}
 
 	// BSGS target of subsequence j: K' * b^(NMIN+hoff+j*d).  The giant kernel solves target * B^u == 1.
-	ulong target = m_mul(kprime_mont, si->base_to_nmin, p, pinv);
-	target = m_mul(target, base_pow(class_offset, p, pinv, mont_one, si->mont_base), p, pinv);
+	ulong target = m_mul(kprime_mont, SI_U64(SI_BASE_TO_NMIN, prime_idx), p, pinv);
+	target = m_mul(target, base_pow(class_offset, p, pinv, mont_one, SI_U64(SI_MONT_BASE, prime_idx)), p, pinv);
 	uint res = res0;
 	for(uint j = 0, hoff = class_offset; ; ++j, hoff += class_mod){
 		const uint bit = cls_off + res;
@@ -747,7 +803,7 @@ STATIC_INLINE void setuptargets_pair(uint pair, __global const sinfo *g_setup, _
 			++slot;
 		}
 		if(j == last_j) break;
-		target = m_mul(target, si->class_base, p, pinv);	// times b^d
+		target = m_mul(target, SI_U64(SI_CLASS_BASE, prime_idx), p, pinv);	// times b^d
 		res += res_step;
 		if(res >= cls_mod) res -= cls_mod;
 	}
@@ -755,7 +811,7 @@ STATIC_INLINE void setuptargets_pair(uint pair, __global const sinfo *g_setup, _
 
 __kernel void setuptargets(
 				__global uint * g_primecount,
-				__global const sinfo * g_setup,
+				__global const ulong * g_setup,
 				__global const uint2 * g_kcnt,
 				__global const uint * g_tbase,
 				__global kd * g_kd,
@@ -806,7 +862,7 @@ __kernel void setuptargets(
 */
 __kernel void setuprecord(
 				__global uint * g_primecount,
-				__global const sinfo * g_setup,
+				__global const ulong * g_setup,
 				__global const uint * g_num_survivors,
 				__global uint * g_tbase,
 				__global prec * g_prec ) {
@@ -820,7 +876,7 @@ __kernel void setuprecord(
 	// targets of this prime, 0 if it has no record.  No return before the barriers below.
 	const bool in_batch = prime_idx < min(g_primecount[0], (uint)PSIZE);
 	uint num_survivors = 0;
-	if(in_batch && g_setup[prime_idx].class_mod) num_survivors = g_num_survivors[prime_idx];
+	if(in_batch && SI_U32(SI_CLASS_MOD, prime_idx)) num_survivors = g_num_survivors[prime_idx];
 
 	// a block of the target pool for each prime: one local atomic per prime, one global per work-group
 	if(lid == 0) l_count = 0;
@@ -843,13 +899,12 @@ __kernel void setuprecord(
 	if(in_batch) g_tbase[prime_idx] = fits ? tbase : KCNT_NONE;
 	if(!fits) return;			// no targets, or the pool is full (the host stops with an error)
 
-	__global const sinfo *si = &g_setup[prime_idx];
-	const uint class_mod = si->class_mod;
+	const uint class_mod = SI_U32(SI_CLASS_MOD, prime_idx);
 
-	const ulong p = si->p, pinv = si->pinv, mont_one = si->mont_one;
+	const ulong p = SI_U64(SI_P, prime_idx), pinv = SI_U64(SI_PINV, prime_idx), mont_one = SI_U64(SI_MONT_ONE, prime_idx);
 
 	// BSGS base B = b^D, D = lcm(d, QSUB) = d * (D/d)
-	const uint n_sub = si->n_sub;
+	const uint n_sub = SI_U32(SI_N_SUB, prime_idx);
 	const uint big_mod = class_mod * n_sub;
 
 	// choose baby/giant steps
@@ -891,9 +946,13 @@ __kernel void setuprecord(
 	rec.p = p;
 	rec.q = pinv;
 	rec.one = mont_one;
-	rec.binv = (n_sub == 1) ? si->class_base_inv
-		 : powm(si->class_base_inv, n_sub, p, pinv, mont_one);			// B^-1 = (b^-d)^(D/d)
-	rec.bm = base_pow((ulong)big_mod * baby_steps, p, pinv, mont_one, si->mont_base);	// B^m = b^(D*m), one giant step
+	rec.binv = (n_sub == 1) ? SI_U64(SI_CLASS_BASE_INV, prime_idx)
+		 : powm(SI_U64(SI_CLASS_BASE_INV, prime_idx), n_sub, p, pinv, mont_one);			// B^-1 = (b^-d)^(D/d)
+	rec.bm = base_pow((ulong)big_mod * baby_steps, p, pinv, mont_one, SI_U64(SI_MONT_BASE, prime_idx));	// B^m = b^(D*m), one giant step
+	// B^-16 and B^(16m): the giant kernel builds its start power tables from them (4 squarings each)
+	rec.binv16 = rec.binv;
+	rec.bm16 = rec.bm;
+	for(uint i = 0; i < 4; ++i){ rec.binv16 = m_sqr(rec.binv16, p, pinv); rec.bm16 = m_sqr(rec.bm16, p, pinv); }
 	rec.d = big_mod;						// n = NMIN + hoff + D*u
 	rec.m = baby_steps;
 	rec.M = giant_steps;

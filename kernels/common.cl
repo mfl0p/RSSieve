@@ -1,5 +1,5 @@
 /*
-	Copyright (C) 2026 Bryan Little
+	Copyright (C) 2027 Bryan Little
 
 	This file is part of RSSieve.
 
@@ -53,6 +53,7 @@ typedef struct {
 	ulong p, q, one;
 	ulong binv;		// B^-1, montgomery
 	ulong bm;		// B^m, montgomery
+	ulong binv16, bm16;	// B^-16 and B^(16m), montgomery (the giant kernel's power tables start from them)
 	uint d, m, M, S;	// subsequence modulus D, baby steps, giant steps, number of targets
 	uint toff;		// start of this prime's S targets in the target pool g_kd (setuprecord)
 	uint pad;
@@ -141,6 +142,60 @@ STATIC_INLINE ulong m_mul(ulong a, ulong b, ulong p, ulong q){
 #endif
 }
 
+// montgomery square a*a*2^-64 mod p: m_mul(a, a, p, q) with the product a*a in 3 partial products
+// instead of 4 (the cross product a0*a1 once, doubled with an add with carry).  Same result as m_mul.
+// Only instructions of sm_20, as in m_mul, so it builds for every NVIDIA GPU with OpenCL.
+STATIC_INLINE ulong m_sqr(ulong a, ulong p, ulong q){
+#if defined(__NV_CL_C_VERSION)
+	ulong r;
+	asm("{\n\t"
+		".reg .u32 a0, a1, p0, p1, q0, q1, t0, t1, t2, t3, c0, c1, c2, m0, m1, u1, u2, u3, k, z;\n\t"
+		"mov.b64 {a0, a1}, %1;\n\t"
+		"mov.b64 {p0, p1}, %2;\n\t"
+		"mov.b64 {q0, q1}, %3;\n\t"
+		"mov.u32 z, 0;\n\t"
+		// t = a * a: a0*a0 + 2*a0*a1*2^32 + a1*a1*2^64
+		"mul.lo.u32 c0, a0, a1;\n\t"
+		"mul.hi.u32 c1, a0, a1;\n\t"
+		"add.cc.u32 c0, c0, c0;\n\t"
+		"addc.cc.u32 c1, c1, c1;\n\t"
+		"addc.u32 c2, z, z;\n\t"
+		"mul.lo.u32 t0, a0, a0;\n\t"
+		"mul.hi.u32 t1, a0, a0;\n\t"
+		"add.cc.u32 t1, t1, c0;\n\t"
+		"madc.lo.cc.u32 t2, a1, a1, c1;\n\t"
+		"madc.hi.u32 t3, a1, a1, c2;\n\t"
+		// m = lo64(t) * q mod 2^64
+		"mul.lo.u32 m0, t0, q0;\n\t"
+		"mul.hi.u32 m1, t0, q0;\n\t"
+		"mad.lo.u32 m1, t0, q1, m1;\n\t"
+		"mad.lo.u32 m1, t1, q0, m1;\n\t"
+		// (u2, u3) = hi64(m * p)
+		"mul.hi.u32 u1, m0, p0;\n\t"
+		"mad.lo.cc.u32 u1, m0, p1, u1;\n\t"
+		"madc.hi.u32 u2, m0, p1, z;\n\t"
+		"mad.lo.cc.u32 u1, m1, p0, u1;\n\t"
+		"madc.hi.cc.u32 u2, m1, p0, u2;\n\t"
+		"addc.u32 u3, z, z;\n\t"
+		"mad.lo.cc.u32 u2, m1, p1, u2;\n\t"
+		"madc.hi.u32 u3, m1, p1, u3;\n\t"
+		// r = hi64(t) - hi64(m*p), + p if it borrowed
+		"sub.cc.u32 t2, t2, u2;\n\t"
+		"subc.cc.u32 t3, t3, u3;\n\t"
+		"subc.u32 k, z, z;\n\t"
+		"and.b32 u2, p0, k;\n\t"
+		"and.b32 u3, p1, k;\n\t"
+		"add.cc.u32 t2, t2, u2;\n\t"
+		"addc.u32 t3, t3, u3;\n\t"
+		"mov.b64 %0, {t2, t3};\n\t"
+		"}"
+		: "=l"(r) : "l"(a), "l"(p), "l"(q));
+	return r;
+#else
+	return m_mul(a, a, p, q);
+#endif
+}
+
 STATIC_INLINE ulong add(ulong a, ulong b, ulong p){
 	ulong r;
 	ulong c = (a >= p - b) ? p : 0;
@@ -158,7 +213,7 @@ STATIC_INLINE ulong powm(ulong x, ulong e, ulong p, ulong q, ulong one) {
 	ulong s = (e << lz) << 1;		// the bits after the leading one, left aligned
 	ulong a = x;
 	for(uint nb = 63 - lz; nb; --nb){
-		a = m_mul(a,a,p,q);
+		a = m_sqr(a,p,q);
 		if((long)s < 0) a = m_mul(a,x,p,q);
 		s <<= 1;
 	}
@@ -193,3 +248,31 @@ STATIC_INLINE void ck_add_global(__global uint *sum, ulong v){
 	atomic_add(&sum[1], (uint)(v >> 32) + ((uint)(old + lo) < old ? 1u : 0u));
 }
 
+
+// x^e mod p, e > 0, fixed 3-bit windows from the top: table x^0..x^7, then per window 3 squarings and
+// one multiply by the window's table entry (x^0 = one when the window is 0).  The control flow
+// depends only on the bit length of e: lanes of a warp with different exponents do not diverge on
+// each bit as in powm.  Same result as powm.
+STATIC_INLINE ulong powm_w3(ulong x, ulong e, ulong p, ulong q, ulong one){
+	const ulong x2 = m_sqr(x, p, q);
+	const ulong x3 = m_mul(x2, x, p, q);
+	const ulong x4 = m_sqr(x2, p, q);
+	const ulong x5 = m_mul(x4, x, p, q);
+	const ulong x6 = m_sqr(x3, p, q);
+	const ulong x7 = m_mul(x6, x, p, q);
+	const uint nbits = 64 - clz(e);
+	int shift = (int)(((nbits - 1) / 3) * 3);	// the top window, 1 to 3 bits
+	uint d = (uint)(e >> shift);
+	ulong a = (d & 4) ? ((d & 2) ? ((d & 1) ? x7 : x6) : ((d & 1) ? x5 : x4))
+			  : ((d & 2) ? ((d & 1) ? x3 : x2) : x);	// d > 0
+	for(shift -= 3; shift >= 0; shift -= 3){
+		a = m_sqr(a, p, q);
+		a = m_sqr(a, p, q);
+		a = m_sqr(a, p, q);
+		d = (uint)(e >> shift) & 7;
+		const ulong t = (d & 4) ? ((d & 2) ? ((d & 1) ? x7 : x6) : ((d & 1) ? x5 : x4))
+					: ((d & 2) ? ((d & 1) ? x3 : x2) : ((d & 1) ? x : one));
+		a = m_mul(a, t, p, q);
+	}
+	return a;
+}

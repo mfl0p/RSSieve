@@ -1,5 +1,5 @@
 /*
-	Copyright (C) 2026 Bryan Little
+	Copyright (C) 2027 Bryan Little
 
 	This file is part of RSSieve.
 
@@ -770,6 +770,9 @@ struct RunResult {
 	uint32_t ls;
 	double sec;
 	uint64_t resumed_p;	// run E: p of the checkpoint the run resumed from (0: started from the beginning)
+	uint32_t numresults;	// factor array size
+	uint64_t reads, overflows;	// reads of the results, and those after a factor array overflow
+	uint32_t min_seg_primes;	// fewest primes per segment
 	workStatus st;		// the sieve's state at the end of the run
 	std::string last_line;	// last line of the factor file
 	int bad_lines;		// lines of the factor file that are not factor, "no factors" or checksum lines
@@ -778,7 +781,7 @@ struct RunResult {
 // One sieve of the test file, from the beginning, or with resume (run E) from the checkpoint file
 // in the working directory, with the checksum line written at the end.
 void run_gpu(oclDevice hardware, const searchData &base_sd, uint64_t pmin, uint64_t pmax,
-	     uint32_t q, uint32_t ls, uint32_t seg_primes, RunResult &r, bool resume = false){
+	     uint32_t q, uint32_t ls, uint32_t seg_primes, RunResult &r, bool resume = false, uint32_t numresults = 1000000){
 	searchData sd = base_sd;
 	sd.test = true;
 	sd.input_file = TEST_INPUT;
@@ -792,7 +795,7 @@ void run_gpu(oclDevice hardware, const searchData &base_sd, uint64_t pmin, uint6
 	sd.write_state_a_next = true;
 	sd.verbose = false;
 	sd.bitmap = NULL;
-	sd.numresults = 1000000;
+	sd.numresults = numresults;		// factor array size (the test does not multiply it at small p)
 	workStatus st = {};
 	st.pmin = pmin;
 	st.pmax = pmax;
@@ -805,6 +808,10 @@ void run_gpu(oclDevice hardware, const searchData &base_sd, uint64_t pmin, uint6
 	r.q = sd.subseq_q;
 	r.ls = sd.ls;
 	r.resumed_p = sd.test_resumed_p;
+	r.numresults = sd.numresults;
+	r.reads = sd.result_reads;
+	r.overflows = sd.overflow_reads;
+	r.min_seg_primes = sd.min_seg_primes;
 	r.st = st;
 	r.factors.clear();
 	r.last_line.clear();
@@ -849,7 +856,7 @@ void run_test( oclDevice hardware, workStatus & st, searchData & sd ){
 	char out[512], err[512];
 
 	msg("\nSelf test\n");
-	msg("  %u input files, each sieved 5 ways and compared with a CPU reference sieve\n", (unsigned)NUM_CASES);
+	msg("  %u input files, each sieved 5 or 6 ways and compared with a CPU reference sieve\n", (unsigned)NUM_CASES);
 	msg("  and the known checksums:\n");
 	msg("    A  Q chosen by the model, the largest BSGS local size, the normal segment size\n");
 	msg("    B  the same Q, local size 64, 3001 primes per segment\n");
@@ -858,6 +865,9 @@ void run_test( oclDevice hardware, workStatus & st, searchData & sd ){
 	msg("    E  checkpoint resume: sieve the first half of the range and save a checkpoint there,\n");
 	msg("       damage the end of the factor file, then sieve the whole range: it must resume from\n");
 	msg("       the checkpoint, repair the factor file and give the same result as A\n");
+	msg("    F  as A with a factor array of an eighth of the factors, so the results are read\n");
+	msg("       many times and the array overflows: the sieve must go back to the segment that\n");
+	msg("       overflowed and give the same result as A (only for files with enough factors)\n");
 
 	int failed = 0;
 	char summary[NUM_CASES][160];
@@ -956,12 +966,34 @@ void run_test( oclDevice hardware, workStatus & st, searchData & sd ){
 		snprintf(ck_line, sizeof(ck_line), "%016" PRIX64, re.checksum);
 		const bool line_ok = (re.last_line == ck_line);
 
+		// F: a factor array of an eighth of the reference factors (at least 64), so the results are
+		// read many times and the array overflows.  The array must hold the factors of the smallest
+		// segment (a p range of 60, or less than 64 after the start is moved to a number coprime to
+		// 30), or the run stops with an error: it holds at least twice the reference factors of any
+		// p range of 64 (a remaining term with two factors there is reported twice), plus 16.  Files
+		// whose factors do not need more than one array have no run F.
+		uint32_t f_size = 64;
+		{
+			std::vector<uint64_t> ps;
+			for(const Fac &x : want) ps.push_back(x.p);
+			std::sort(ps.begin(), ps.end());
+			size_t dense = 0;		// most reference factors in a p range of 64
+			for(size_t i = 0, j = 0; i < ps.size(); ++i){
+				while(j < ps.size() && ps[j] < ps[i] + 64) ++j;
+				dense = std::max(dense, j - i);
+			}
+			f_size = (uint32_t)std::max<size_t>({ (size_t)64, want.size() / 8, 2 * dense + 16 });
+		}
+		const bool run_f = f_size < want.size();
+		RunResult rf;
+		if(run_f) run_gpu(hardware, sd, pmin, pmax, 0, 0, 0, rf, false, f_size);
+
 		bool ok = true;
-		const RunResult *runs[5] = { &ra, &rb, &rc, &rd, &re };
-		const char *labels[5] = { "A", "B", "C", "D", "E" };
+		const RunResult *runs[6] = { &ra, &rb, &rc, &rd, &re, &rf };
+		const char *labels[6] = { "A", "B", "C", "D", "E", "F" };
 		const Expected &ex = expected[ci];
-		const uint64_t want_ck[5] = { ex.ck_a, ex.ck_a, ex.ck_c, ex.ck_d, ex.ck_a };
-		for(int r = 0; r < 5; ++r){
+		const uint64_t want_ck[6] = { ex.ck_a, ex.ck_a, ex.ck_c, ex.ck_d, ex.ck_a, ex.ck_a };
+		for(int r = 0; r < (run_f ? 6 : 5); ++r){
 			const RunResult &R = *runs[r];
 			const bool f_ok = (R.factors == want) && R.bad_lines == 0;
 			const bool c_ok = (R.checksum == want_ck[r]) && (r != 1 || R.checksum == ra.checksum) && (r != 4 || (line_ok && resumed));
@@ -992,6 +1024,11 @@ void run_test( oclDevice hardware, workStatus & st, searchData & sd ){
 							 "              the second run did not resume from the checkpoint\n");
 			if(r == 4 && !line_ok) both("              the factor file does not end with the checksum line\n",
 						   "              the factor file does not end with the checksum line\n");
+			if(r == 5){
+				snprintf(out, sizeof(out), "              factor array %u: %" PRIu64 " result reads, %" PRIu64 " after an overflow, segments down to %u primes\n",
+					 R.numresults, R.reads, R.overflows, R.min_seg_primes);
+				both(out, out);
+			}
 		}
 		if(!ok) ++failed;
 		msg("  Result      %s\n", ok ? "PASS" : "FAIL");

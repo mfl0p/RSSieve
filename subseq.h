@@ -1,5 +1,5 @@
 /*
-	Copyright (C) 2026 Bryan Little
+	Copyright (C) 2027 Bryan Little
 
 	This file is part of RSSieve.
 

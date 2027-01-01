@@ -1,5 +1,5 @@
 /*
-	Copyright (C) 2026 Bryan Little
+	Copyright (C) 2027 Bryan Little
 
 	This file is part of RSSieve.
 
@@ -82,6 +82,7 @@
 #include "subseq.h"
 
 static_assert(MAX_ACTIVE_COMPONENTS_HOST == MAX_ACTIVE_COMPONENTS, "sinfo in cl_sieve.h must match kernels/setup.cl");
+static_assert(sizeof(prec) == 80, "prec in cl_sieve.h must match kernels/common.cl (and REC_WORDS in kernels/giant.cl)");
 // setuprecord (kernels/setup.cl) and bsgs_cost (subseq.cpp) skip any m with S*M > 2^31-1, and the
 // largest m (m_cap) must always pass.  For m_cap, with S <= KCOUNT*(D/d), D/d <= QSUB <= CLS_MOD and
 // num_u <= 2^31/D + 1, S*M <= KCOUNT*(2^31/PLAN_MAXM + 2*CLS_MOD).
@@ -192,6 +193,7 @@ static void print_status(const workStatus &st, statusState &ss){
 	const auto now = std::chrono::steady_clock::now();
 	const double dt = std::chrono::duration<double>(now - ss.last).count();
 	if(dt <= 0) return;
+	if(st.p < ss.last_p){ ss.last = now; ss.last_p = st.p; return; }	// p went back after a factor array overflow
 	const double inst = (double)(st.p - ss.last_p) / dt;
 	ss.rate = (ss.rate > 0) ? 0.7 * ss.rate + 0.3 * inst : inst;
 	ss.last = now;
@@ -321,7 +323,6 @@ void cleanup( progData & pd, searchData & sd, workStatus & st ){
 	ocl_free(pd.d_tbase);
 	ocl_free(pd.d_cls);
 	ocl_free(pd.d_lsym);
-	ocl_free(pd.d_hidx);
 	ocl_free(pd.d_bitmap);
 	ocl_free(pd.d_sum);
 	ocl_free(pd.d_check);
@@ -595,7 +596,26 @@ int factorcompare_term(const void *a, const void *b) {
 	return 0;
 }
 
-void getResults( progData & pd, workStatus & st, searchData & sd, oclDevice hardware, cl_uint *h_primecount ){
+// What one read of the GPU results (getResults) found, for sizing the next interval
+struct drainInfo {
+	bool overflow;		// the factor array overflowed: st.p went back to the segment that overflowed
+	uint32_t factors;	// factors the GPU stored in the segments kept
+	uint64_t primes;	// primes in the segments kept
+	uint32_t segments;	// segments kept
+};
+
+// Read the results since the last clearresult from the GPU (the queue must be empty): the prime
+// count, checksum and factors, which are verified and appended to the factor file.  With
+// do_checkpoint the checkpoint file is written too; without it, the factor lines are ahead of the
+// checkpoint, as when the program stops between the two (they are removed on resume, and found
+// again).
+// After a factor array overflow only the segments before the one that overflowed are kept: their
+// factors, prime count and checksum, from the rollback point clearn recorded at the start of that
+// segment, and st.p goes back to its first p.  clearfactors removed none of the factors from that
+// segment on, so the GPU bitmap is as it was at its start, and sieving again from there gives the
+// same factors and checksum.
+void getResults( progData & pd, workStatus & st, searchData & sd, oclDevice hardware, cl_uint *h_primecount,
+		 bool do_checkpoint, drainInfo &di ){
 
 	status_clear();
 
@@ -609,9 +629,31 @@ void getResults( progData & pd, workStatus & st, searchData & sd, oclDevice hard
 	// copy prime count to host memory, blocking
 	ocl_read(hardware, pd.d_primecount, PRIMECOUNT_WORDS*sizeof(cl_uint), h_primecount);
 
+	uint32_t numfactors = h_primecount[2];
+	di.overflow = (h_primecount[9] != 0);
+	di.segments = h_primecount[10];
+	if(di.overflow){
+		// keep the segments before the one that overflowed, from the rollback point
+		const uint64_t seg_p = ((uint64_t)h_primecount[12] << 32) | h_primecount[11];
+		if(di.segments == 0 || seg_p < st.pmin || seg_p >= st.p){
+			fprintf(stderr,"Error: invalid factor array rollback point from the GPU\n");
+			printf("Error: invalid factor array rollback point from the GPU\n");
+			exit(EXIT_FAILURE);
+		}
+		--di.segments;
+		st.p = seg_p;
+		numfactors = h_primecount[5];
+		h_sum = ((uint64_t)h_primecount[15] << 32) | h_primecount[14];
+		h_primecount[6] = h_primecount[13];
+		h_check[0] = h_primecount[16];
+		h_check[1] = h_primecount[17];
+	}
+	di.factors = numfactors;
+	di.primes = h_sum;
+
 	st.primecount += h_sum;
 	st.dupcount += h_primecount[6];
-	st.checksum += ((uint64_t)h_check[1] << 32) | h_check[0];	// primes, K'^E, baby and giant steps since the last checkpoint
+	st.checksum += ((uint64_t)h_check[1] << 32) | h_check[0];	// primes, K'^E, baby and giant steps of the segments kept
 
 	// target pool: peak use (setuprecord).  A prime that did not fit got no BSGS record.
 	if(h_primecount[8] > sd.tpool){
@@ -627,14 +669,6 @@ void getResults( progData & pd, workStatus & st, searchData & sd, oclDevice hard
 		exit(EXIT_FAILURE);
 	}
 
-	uint32_t numfactors = h_primecount[2];
-	// factor array overflow: the giant kernel sets [9] for every factor that did not fit, so this
-	// also catches a 32-bit count that wrapped around past the array size
-	if(h_primecount[9]){
-		fprintf(stderr,"Error: factor buffer overflow (more than %u factors between checkpoints)\n", sd.numresults);
-		printf("Error: factor buffer overflow (more than %u factors between checkpoints)\n", sd.numresults);
-		exit(EXIT_FAILURE);
-	}
 	if(numfactors){
 
 		// used to check array bounds
@@ -754,7 +788,7 @@ void getResults( progData & pd, workStatus & st, searchData & sd, oclDevice hard
 
 	}
 
-	checkpoint(st, sd);
+	if(do_checkpoint) checkpoint(st, sd);
 }
 
 
@@ -1396,8 +1430,8 @@ void cl_sieve( oclDevice hardware, workStatus & st, searchData & sd ){
 	}
 
 	// need to increase factor buffer at low P.  Sized here, after resuming (st.p), because it is
-	// compiled into the giant kernels as NUMRESULTS.
-	if( st.p < UINT32_MAX ){
+	// compiled into the giant kernels as NUMRESULTS.  The self test sets the size it wants.
+	if( st.p < UINT32_MAX && !sd.test ){
 		sd.numresults *= 10;
 	}
 	uint64_t factor_bytes = sd.numresults * sizeof(factor);
@@ -1475,23 +1509,16 @@ void cl_sieve( oclDevice hardware, workStatus & st, searchData & sd ){
 	pd.d_tbase = ocl_alloc(hardware, (size_t)sd.psize*sizeof(cl_uint), CL_MEM_READ_WRITE, "d_tbase");
 	pd.d_lsym = ocl_alloc(hardware, (size_t)(lsym_tables.words ? lsym_tables.words : 1)*sizeof(cl_uint), CL_MEM_READ_ONLY, "d_lsym");
 	pd.d_cls = ocl_alloc(hardware, (size_t)st.kcount*cls_words*sizeof(cl_uint), CL_MEM_READ_ONLY, "d_cls");
-	// baby step index table, one per work-group in a giant kernel launch
-	// one table per persistent giant work-group: enough work-groups to fill every compute unit
-	// several times over, they take primes from a work queue
-	uint64_t hidx_per_group = (uint64_t)sd.nb * 4 * sizeof(cl_ushort);
+	// persistent giant work-groups: enough to fill every compute unit several times over, they
+	// take primes from a work queue.  The hash table is in local memory only (no global buffer).
 	sd.giant_groups = sd.computeunits * 8;
-	if( (uint64_t)sd.giant_groups * hidx_per_group > sd.maxalloc ){
-		sd.giant_groups = (uint32_t)(sd.maxalloc / hidx_per_group);
-	}
-	pd.d_hidx = ocl_alloc(hardware, (size_t)sd.giant_groups*hidx_per_group, CL_MEM_READ_WRITE, "d_hidx");
 
 	// print kernel config
 	const uint64_t kernel_local_mem = ocl_kernel_local_mem(hardware, pd.giant);
-	uint64_t hh = (uint64_t)sd.giant_groups * hidx_per_group / 1000000;
 	const uint32_t kd_mb = (uint32_t)(((uint64_t)sd.tpool * sizeof(kd) + (uint64_t)sd.psize * st.kcount * sizeof(cl_uint2)) / 1000000);
 	msg("  BSGS kernel        local size %u, %u hash buckets, up to %u baby steps, %u bytes local memory\n",
 	    sd.ls, sd.nb, sd.maxm, (uint32_t)kernel_local_mem);
-	msg("  Segment            %u primes (hash tables %u MB, targets %u MB)\n", sd.range_primes, (uint32_t)hh, kd_mb);
+	msg("  Segment            %u primes (targets %u MB)\n", sd.range_primes, kd_mb);
 
 	// setup global sizes
 	ocl_set_global( pd.clearn, 64 );
@@ -1523,6 +1550,8 @@ void cl_sieve( oclDevice hardware, workStatus & st, searchData & sd ){
 
 	// set static kernel args
 	ocl_arg(pd.clearn, 0, pd.d_primecount);
+	ocl_arg(pd.clearn, 1, pd.d_sum);
+	ocl_arg(pd.clearn, 2, pd.d_check);		// arg 3, the segment's first p, is set for each segment
 
 	ocl_arg(pd.clearresult, 0, pd.d_primecount);
 	ocl_arg(pd.clearresult, 1, pd.d_sum);
@@ -1566,7 +1595,6 @@ void cl_sieve( oclDevice hardware, workStatus & st, searchData & sd ){
 	ocl_arg(pd.giant, ai++, pd.d_factor);
 	ocl_arg(pd.giant, ai++, pd.d_prec);
 	ocl_arg(pd.giant, ai++, pd.d_kd);
-	ocl_arg(pd.giant, ai++, pd.d_hidx);
 	ocl_arg(pd.giant, ai++, pd.d_bitmap);
 	ocl_arg(pd.giant, ai++, pd.d_check);
 
@@ -1598,24 +1626,16 @@ void cl_sieve( oclDevice hardware, workStatus & st, searchData & sd ){
 	const double irsize = (st.pmax > st.pmin) ? 1.0 / (double)(st.pmax - st.pmin) : 1.0;	// st.pmax is -P + 1 (exclusive)
 	statusState status = { std::chrono::steady_clock::now(), st.p, 0.0 };
 
-	// Kernel queue limit and factor buffer guard.
-	// Segments are queued in batches.  After the first segment of a batch a non-blocking read of the
-	// GPU counters (or a marker, see below) is queued with an event.  Once the batch holds queue_target segments the CPU
-	// sleep-waits on that event, so about queue_target-1 segments (~0.1 second of GPU work) stay
-	// queued and the GPU never runs dry.  queue_target adapts to the measured segment time.
-	// The counters read by the event also give the factor count: a checkpoint is forced once the
-	// factor array is half full.  The half margin covers the ~0.1 second of segments still queued.
-	// When the -p argument is 2^32 or above the event is a marker instead of a read, and only the
-	// 1 minute checkpoint and the overflow check in getResults guard the factor array.
+	// Kernel queue limit.
+	// Segments are queued in batches.  After the first segment of a batch a marker is queued with an
+	// event.  Once the batch holds queue_target segments the CPU sleep-waits on that event, so about
+	// queue_target-1 segments (~0.1 second of GPU work) stay queued and the GPU never runs dry.
+	// queue_target adapts to the measured segment time.  The event is a marker only, no data is read
+	// (a read event caused high CPU usage on Windows).
 	const double queue_seconds = 0.1;		// target depth of the kernel queue
 	const uint32_t queue_max = 100;
-	const uint32_t halfres = sd.numresults / 2;
-	cl_uint h_count[3] = {0, 0, 0};
 	cl_event batch_event = NULL;
 	bool batch_pending = false;			// event of the current batch not yet waited on
-	// batch event type, fixed for the run by the -p argument: a counter read when pmin < 2^32,
-	// otherwise a marker (the read event causes high CPU usage on Windows)
-	const bool batch_has_read = (st.pmin < ((uint64_t)1 << 32));
 	uint32_t batch_segments = 0;			// segments queued in the current batch
 	uint32_t prev_batch_segments = 0;		// size of the previous batch
 	uint64_t batch_total_segments = 0;		// sum of the sizes of the batches waited on, for the average
@@ -1624,104 +1644,118 @@ void cl_sieve( oclDevice hardware, workStatus & st, searchData & sd ){
 	bool batch_timing_valid = false;		// last_batch_done is from a continuously busy GPU
 	std::chrono::steady_clock::time_point last_batch_done;
 
+	// Factor array budget.  The factors found since the last read of the results (the queue is
+	// drained and getResults reads them) stay in the GPU's factor array, and the GPU is not read in
+	// between.  So the host limits the primes queued between two reads to a budget: half of the
+	// array divided by the factors per prime of the last interval (an upper estimate: the count plus
+	// 3 standard deviations), and at most 64 times that interval's primes.  The first interval is
+	// 16 segments.  Where factors are sparse the budget passes the 1 minute checkpoint after two
+	// reads, and from then on the results are only read at the checkpoints.  A budget below one
+	// segment makes the segments smaller (seg_primes).  The budget is an estimate: an overflow
+	// anyway only costs the segments queued after the one that overflowed.  The segments before it
+	// are kept and the sieve goes on from it (see getResults), with a budget below what overflowed.
+	const double budget_fill = 0.5 * sd.numresults;	// factors the budget aims for
+	uint32_t seg_primes = sd.range_primes;		// primes per segment, at most range_primes
+	uint32_t min_seg_primes = seg_primes;		// the smallest used, for the report
+	uint64_t budget = 16 * (uint64_t)seg_primes;	// primes to queue before the next read
+	uint64_t queued = 0;				// primes queued since the last read (seg_primes per segment)
+	uint64_t read_count = 0, overflow_count = 0;	// reads of the results, and those that found an overflow
+
 	ocl_run(hardware, pd.clearresult);
 
-	// main search loop
-	while(st.p < st.pmax){
+	// main search loop: queue a segment, then read the results if they are due
+	while(true){
 
-		// segment length for about range_primes primes at this p
-		const uint64_t range = segment_range(st.p, sd.range_primes);
-		uint64_t stop = st.p + range;
-		if(stop > st.pmax || stop < st.p){
-			// ck overflow
-			stop = st.pmax;
-		}
+		if(st.p < st.pmax){
 
-		// clear prime count
-		ocl_run(hardware, pd.clearn);
+			// segment length for about seg_primes primes at this p
+			const uint64_t seg_start = st.p;
+			const uint64_t range = segment_range(st.p, seg_primes);
+			uint64_t stop = st.p + range;
+			if(stop > st.pmax || stop < st.p){
+				// ck overflow
+				stop = st.pmax;
+			}
 
-		// test small primes that cannot be generated with getsegprimes kernel
-		if(st.p < SMALL_PRIME_LIMIT){
-			uint64_t stop_sm = (stop > SMALL_PRIME_LIMIT) ? SMALL_PRIME_LIMIT : stop;
-			ocl_arg(pd.addsmallprimes, 0, st.p);
-			ocl_arg(pd.addsmallprimes, 1, stop_sm);
-			ocl_run(hardware, pd.addsmallprimes);
-			st.p = stop_sm;
-		}
-		
-		// get a segment of primes (2-PRPs)
-		int32_t wheelidx;
-		uint64_t kernel_start = st.p;
-		findWheelOffset(kernel_start, wheelidx);
-		
-		ocl_arg(pd.getsegprimes, 0, kernel_start);
-		ocl_arg(pd.getsegprimes, 1, stop);
-		ocl_arg(pd.getsegprimes, 2, wheelidx);
-		ocl_set_global( pd.getsegprimes, (range/60)+1 );
-		ocl_run(hardware, pd.getsegprimes);
+			// clear prime count, and record the segment's start as the rollback point
+			ocl_arg(pd.clearn, 3, seg_start);
+			ocl_run(hardware, pd.clearn);
+
+			// test small primes that cannot be generated with getsegprimes kernel
+			if(st.p < SMALL_PRIME_LIMIT){
+				uint64_t stop_sm = (stop > SMALL_PRIME_LIMIT) ? SMALL_PRIME_LIMIT : stop;
+				ocl_arg(pd.addsmallprimes, 0, st.p);
+				ocl_arg(pd.addsmallprimes, 1, stop_sm);
+				ocl_run(hardware, pd.addsmallprimes);
+				st.p = stop_sm;
+			}
+
+			// get a segment of primes (2-PRPs)
+			int32_t wheelidx;
+			uint64_t kernel_start = st.p;
+			findWheelOffset(kernel_start, wheelidx);
+
+			ocl_arg(pd.getsegprimes, 0, kernel_start);
+			ocl_arg(pd.getsegprimes, 1, stop);
+			ocl_arg(pd.getsegprimes, 2, wheelidx);
+			ocl_set_global( pd.getsegprimes, (range/60)+1 );
+			ocl_run(hardware, pd.getsegprimes);
 //		float kernel_ms = ocl_run_timed(hardware, pd.getsegprimes);
 //		printf("%f ms gsp\n",kernel_ms);
 
-		// setup sieve primes, power residue classes, choose BSGS steps per prime
-		ocl_run(hardware, pd.setupprime);
-		ocl_run(hardware, pd.setupk);
-		ocl_run(hardware, pd.setuprecord);
-		ocl_run(hardware, pd.setuptargets);
+			// setup sieve primes, power residue classes, choose BSGS steps per prime
+			ocl_run(hardware, pd.setupprime);
+			ocl_run(hardware, pd.setupk);
+			ocl_run(hardware, pd.setuprecord);
+			ocl_run(hardware, pd.setuptargets);
 //		kernel_ms = ocl_run_timed(hardware, pd.setupprime);
 //		kernel_ms += ocl_run_timed(hardware, pd.setupk);
 //		kernel_ms += ocl_run_timed(hardware, pd.setuprecord);
 //		printf("%f ms setup\n",kernel_ms);
 
-		// BSGS: persistent work-groups take prime records from a device work queue, one launch
-		// per segment, the host does not need the record count
-		ocl_run(hardware, pd.giant);
+			// BSGS: persistent work-groups take prime records from a device work queue, one launch
+			// per segment, the host does not need the record count
+			ocl_run(hardware, pd.giant);
 //		kernel_ms = ocl_run_timed(hardware, pd.giant);
 //		printf("%f ms giant\n",kernel_ms);
 
-		// remove this segment's factored terms from the bitmap, after all its BSGS kernels
-		ocl_run(hardware, pd.clearfactors);
+			// remove this segment's factored terms from the bitmap, after all its BSGS kernels
+			ocl_run(hardware, pd.clearfactors);
 
-		st.p = stop;
+			st.p = stop;
+			queued += seg_primes;
 
-		// first segment of a batch: queue the event the CPU will wait on.
-		// With -p below 2^32 it is a counter read, which also gives the factor count for the half-full
-		// check.  With -p at 2^32 or above only a marker is queued, and the 1 minute checkpoint bounds
-		// the factor array.
-		if(!batch_pending){
-			if(batch_has_read)
-				batch_event = ocl_read_event(hardware, pd.d_primecount, 3*sizeof(cl_uint), h_count);
-			else
+			// first segment of a batch: queue the marker the CPU will wait on
+			if(!batch_pending){
 				batch_event = ocl_marker_event(hardware);
-			batch_pending = true;
-			batch_segments = 0;
-		}
-		++batch_segments;
-
-		// limit the kernel queue: sleep until the first segment of this batch is done
-		bool factors_half_full = false;
-		if(batch_segments >= queue_target){
-			waitOnEvent(hardware, batch_event);
-			batch_pending = false;
-			// h_count is only filled by a read: with markers it stays zero
-			factors_half_full = batch_has_read && (h_count[2] > halfres);
-
-			// Between the previous batch's first segment completing and this batch's first segment
-			// completing, the GPU ran exactly prev_batch_segments segments (the rest of the previous
-			// batch plus this batch's first).  Size the next batch for queue_seconds of GPU work.
-			const auto now = std::chrono::steady_clock::now();
-			if(batch_timing_valid){
-				const double batch_sec = std::chrono::duration<double>(now - last_batch_done).count();
-				const double seg_sec = batch_sec / prev_batch_segments;
-				double target = (seg_sec > 0) ? queue_seconds / seg_sec : queue_max;
-				if(target < 2) target = 2;			// keep at least one segment queued while waiting
-				if(target > queue_max) target = queue_max;
-				queue_target = (uint32_t)target;
+				batch_pending = true;
+				batch_segments = 0;
 			}
-			last_batch_done = now;
-			prev_batch_segments = batch_segments;
-			batch_total_segments += batch_segments;
-			++batch_count;
-			batch_timing_valid = true;
+			++batch_segments;
+
+			// limit the kernel queue: sleep until the first segment of this batch is done
+			if(batch_segments >= queue_target){
+				waitOnEvent(hardware, batch_event);
+				batch_pending = false;
+
+				// Between the previous batch's first segment completing and this batch's first segment
+				// completing, the GPU ran exactly prev_batch_segments segments (the rest of the previous
+				// batch plus this batch's first).  Size the next batch for queue_seconds of GPU work.
+				const auto now = std::chrono::steady_clock::now();
+				if(batch_timing_valid){
+					const double batch_sec = std::chrono::duration<double>(now - last_batch_done).count();
+					const double seg_sec = batch_sec / prev_batch_segments;
+					double target = (seg_sec > 0) ? queue_seconds / seg_sec : queue_max;
+					if(target < 2) target = 2;			// keep at least one segment queued while waiting
+					if(target > queue_max) target = queue_max;
+					queue_target = (uint32_t)target;
+				}
+				last_batch_done = now;
+				prev_batch_segments = batch_segments;
+				batch_total_segments += batch_segments;
+				++batch_count;
+				batch_timing_valid = true;
+			}
 		}
 
 		const auto time_curr = std::chrono::steady_clock::now();
@@ -1733,36 +1767,55 @@ void cl_sieve( oclDevice hardware, workStatus & st, searchData & sd ){
 			boinc_last = time_curr;
 		}
 
-		// checkpoint at 1 minute or when the factor array is half full (half-full is only known when -p < 2^32)
-		if( time_curr - ckpt_last > std::chrono::seconds(60) || factors_half_full ){
+		// Read the results at the end of the range, at the 1 minute checkpoint, or when the next
+		// segment would pass the factor array budget.  Only the first two write a checkpoint.
+		const bool at_end = (st.p >= st.pmax);
+		const bool ckpt_due = (time_curr - ckpt_last > std::chrono::seconds(60));
+		if( at_end || ckpt_due || queued + seg_primes > budget ){
 			if(batch_pending){
 				waitOnEvent(hardware, batch_event);
 				batch_pending = false;
 			}
 			sleepCPU(hardware);
+			drainInfo di;
 			boinc_begin_critical_section();
-			getResults(pd, st, sd, hardware, h_primecount);
+			getResults(pd, st, sd, hardware, h_primecount, at_end || ckpt_due, di);
+			++read_count;
+			const bool done = at_end && !di.overflow;
+			if(done){
+				boinc_fraction_done(1.0);
+				finalizeResults(st, sd);
+			}
 			boinc_end_critical_section();
-			ckpt_last = time_curr;
+			if(done) break;
+			if(ckpt_due) ckpt_last = time_curr;
 			ocl_run(hardware, pd.clearresult);
 			batch_timing_valid = false;		// the queue was drained, restart the timing
+
+			// the next interval's budget, from the factors per prime of the segments kept
+			const double f = di.factors;
+			double rate = di.primes ? (f + 3.0 * sqrt(f) + 3.0) / (double)di.primes : 0.0;	// factors per prime
+			uint64_t limit = 64 * std::max<uint64_t>(di.primes, seg_primes);
+			if(di.overflow){
+				++overflow_count;
+				// the segment that overflowed (about seg_primes primes) had more than the rest of the array
+				rate = std::max(rate, ((double)sd.numresults - f) / seg_primes);
+				limit = (di.primes + seg_primes) / 2;
+				if(di.segments == 0 && seg_primes <= 1){
+					fprintf(stderr,"Error: factor buffer overflow: more than %u factors in the smallest segment at p = %" PRIu64 "\n", sd.numresults, st.p);
+					printf("Error: factor buffer overflow: more than %u factors in the smallest segment at p = %" PRIu64 "\n", sd.numresults, st.p);
+					exit(EXIT_FAILURE);
+				}
+			}
+			budget = limit;
+			if(rate > 0 && budget_fill / rate < (double)budget) budget = (uint64_t)(budget_fill / rate);
+			if(budget < 1) budget = 1;
+			seg_primes = (uint32_t)std::min<uint64_t>(sd.range_primes, budget);
+			min_seg_primes = std::min(min_seg_primes, seg_primes);
+			queued = 0;
 		}
 
 	}
-
-	if(batch_pending){
-		waitOnEvent(hardware, batch_event);
-		batch_pending = false;
-	}
-
-	sleepCPU(hardware);
-
-	boinc_begin_critical_section();
-	st.p = st.pmax;
-	boinc_fraction_done(1.0);
-	getResults(pd, st, sd, hardware, h_primecount);
-	finalizeResults(st,sd);
-	boinc_end_critical_section();
 
 	// average kernel queue batch size (segments queued per CPU sleep-wait)
 	const double avg_batch = batch_count ? (double)batch_total_segments / (double)batch_count : 0.0;
@@ -1776,6 +1829,13 @@ void cl_sieve( oclDevice hardware, workStatus & st, searchData & sd ){
 	msg_out("  Checksum           %016" PRIX64 "\n", st.checksum);	// stdout only
 	msg("  Sieve time         %.3f s\n", sieve_sec);
 	msg("  Average batch      %.1f segments (%" PRIu64 " batches)\n", avg_batch, batch_count);
+	sd.result_reads = read_count;
+	sd.overflow_reads = overflow_count;
+	sd.min_seg_primes = min_seg_primes;
+	if(overflow_count || min_seg_primes < sd.range_primes)
+		msg("  Result reads       %" PRIu64 " (%" PRIu64 " after a factor array overflow, segments down to %u primes)\n", read_count, overflow_count, min_seg_primes);
+	else
+		msg("  Result reads       %" PRIu64 "\n", read_count);
 	msg("Sieve complete\n");
 
 	// cleanup

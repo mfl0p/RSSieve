@@ -1,5 +1,5 @@
 /*
-	Copyright (C) 2026 Bryan Little
+	Copyright (C) 2027 Bryan Little
 
 	This file is part of RSSieve.
 
@@ -102,8 +102,6 @@ void ocl_free(cl_mem &buffer);		// releases it (if not NULL) and sets it to NULL
 // must stay valid, and (for a read) is not filled, until a later wait on the queue.
 void ocl_write(const oclDevice &dev, cl_mem buffer, size_t bytes, const void *host, bool blocking = true);
 void ocl_read(const oclDevice &dev, cl_mem buffer, size_t bytes, void *host, bool blocking = true);
-// queue a read and return its event (the caller waits on it and releases it)
-cl_event ocl_read_event(const oclDevice &dev, cl_mem buffer, size_t bytes, void *host);
 // queue a marker and return its event (the caller waits on it and releases it)
 cl_event ocl_marker_event(const oclDevice &dev);
 

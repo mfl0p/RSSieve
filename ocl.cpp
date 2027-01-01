@@ -1,5 +1,5 @@
 /*
-	Copyright (C) 2026 Bryan Little
+	Copyright (C) 2027 Bryan Little
 
 	This file is part of RSSieve.
 
@@ -238,13 +238,6 @@ void ocl_write(const oclDevice &dev, cl_mem buffer, size_t bytes, const void *ho
 void ocl_read(const oclDevice &dev, cl_mem buffer, size_t bytes, void *host, bool blocking){
 	const cl_int err = clEnqueueReadBuffer(dev.queue, buffer, blocking ? CL_TRUE : CL_FALSE, 0, bytes, host, 0, NULL, NULL);
 	ocl_check(err, "clEnqueueReadBuffer");
-}
-
-cl_event ocl_read_event(const oclDevice &dev, cl_mem buffer, size_t bytes, void *host){
-	cl_event ev;
-	const cl_int err = clEnqueueReadBuffer(dev.queue, buffer, CL_FALSE, 0, bytes, host, 0, NULL, &ev);
-	ocl_check(err, "clEnqueueReadBuffer");
-	return ev;
 }
 
 cl_event ocl_marker_event(const oclDevice &dev){

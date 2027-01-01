@@ -1,5 +1,5 @@
 /*
-	Copyright (C) 2026 Bryan Little
+	Copyright (C) 2027 Bryan Little
 
 	This file is part of RSSieve.
 
@@ -257,7 +257,8 @@ int main(int argc, char *argv[])
         options.normal_thread_priority = true;
         boinc_init_options(&options);
 
-	msg("RSSieve %s.%s by Bryan Little, an OpenCL sieve for k*b^n+1 and k*b^n-1\n", VERSION_MAJOR, VERSION_MINOR);
+	msg("RSSieve %s.%s an OpenCL sieve for k*b^n+-1\n", VERSION_MAJOR, VERSION_MINOR);
+	msg("Copyright 2027 Bryan Little GPL 3.0+\n");
 	msg("Built " __DATE__ " with GCC " __VERSION__ "\n");
 
 	// command line, for diagnostics

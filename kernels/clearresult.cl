@@ -1,5 +1,5 @@
 /*
-	Copyright (C) 2026 Bryan Little
+	Copyright (C) 2027 Bryan Little
 
 	This file is part of RSSieve.
 
@@ -35,6 +35,7 @@ __kernel void clearresult(__global uint *g_primecount, __global ulong *g_sum, __
 		g_primecount[6] = 0;	// # of factors of terms not in the bitmap (not in the input, or already factored)
 		g_primecount[8] = 0;	// peak target pool use, for overflow checking
 		g_primecount[9] = 0;	// factor array overflow flag (giant), for overflow checking
+		g_primecount[10] = 0;	// segments started (clearn)
 
 		g_sum[0] = 0;		// total primecount between checkpoints
 		g_check[0] = 0;		// work checksum between checkpoints {lo, hi}

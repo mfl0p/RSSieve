@@ -1,5 +1,5 @@
 /*
-	Copyright (C) 2026 Bryan Little
+	Copyright (C) 2027 Bryan Little
 
 	This file is part of RSSieve.
 
@@ -24,8 +24,11 @@
 
 // g_primecount words: [0] primes in the segment, [1] largest prime count, [2] factors, [3] BSGS
 // records, [4] giant work queue, [5] factor count at segment start, [6] factors of terms not in the bitmap,
-// [7] target pool position, [8] peak target pool use, [9] factor array overflow flag
-#define PRIMECOUNT_WORDS 10
+// [7] target pool position, [8] peak target pool use, [9] factor array overflow flag.
+// The rollback point, the start of the last segment begun before an overflow (clearn): [10] segments
+// begun since clearresult, [11-12] the segment's first p, [13] [6] at its start, [14-15] the prime
+// total and [16-17] the work checksum at its start ({lo, hi}); [5] is its factor count.
+#define PRIMECOUNT_WORDS 18
 
 // Upper limit on local memory per work-group for every kernel, on any GPU.  The device's own
 // CL_DEVICE_LOCAL_MEM_SIZE is used if it is smaller.  The BSGS hash table is sized to fit under it.
@@ -67,11 +70,15 @@ typedef struct {
 typedef struct {
 	cl_ulong p, q, one;
 	cl_ulong binv, bm;
+	cl_ulong binv16, bm16;	// B^-16 and B^(16m)
 	cl_uint d, m, M, S;
 	cl_uint toff, pad;	// toff: start of the prime's targets in the target pool
 } prec;
 
-// per-prime setup data, written by setupprime, read by setupk, setuprecord and setuptargets, must match kernels/setup.cl
+// per-prime setup data, written by setupprime, read by setupk, setuprecord and setuptargets.  The host
+// only sizes the buffer with it (psize times this struct): the kernels store the same fields as a
+// structure of arrays, one array of PSIZE entries per field (the SI_ indices in kernels/setup.cl,
+// which must list the same fields)
 #define MAX_ACTIVE_COMPONENTS_HOST 16		// MAX_ACTIVE_COMPONENTS in subseq.h
 typedef struct {
 	cl_ulong p, pinv, mont_one, r_squared, mont_base, cofactor, base_to_nmin;
@@ -79,7 +86,7 @@ typedef struct {
 	cl_ulong comp_generator[MAX_ACTIVE_COMPONENTS_HOST];
 	cl_ulong comp_exp[MAX_ACTIVE_COMPONENTS_HOST];
 	cl_uint class_mod, num_comp, memb_mask;
-	cl_uint n_sub, cls_mod, cls_off, res_step, nmin_mod_cls, nmin_neg_mod_d, pad;
+	cl_uint n_sub, cls_mod, cls_off, res_step, nmin_mod_cls, nmin_neg_mod_d, sort_key;
 	cl_uint comp_modulus[MAX_ACTIVE_COMPONENTS_HOST];
 	cl_uint comp_order[MAX_ACTIVE_COMPONENTS_HOST];
 	cl_uint comp_crt[MAX_ACTIVE_COMPONENTS_HOST];
@@ -130,6 +137,8 @@ typedef struct {
 	uint32_t seg_primes;	// self test: primes per segment (0 = PRIMES_PER_CU per compute unit)
 	bool test_resume;	// self test (run E): resume from a checkpoint file at start-up, as a normal run does
 	uint64_t test_resumed_p;	// self test: p of the checkpoint the run resumed from (0: started from the beginning)
+	uint64_t result_reads, overflow_reads;	// set by the sieve: reads of the GPU results, and those after a factor array overflow
+	uint32_t min_seg_primes;	// set by the sieve: the fewest primes per segment it used
 	size_t bitmap_bits_per_sequence;
 	size_t bitmap_words_per_sequence;
 	size_t bitmap_total_words;
@@ -147,7 +156,7 @@ typedef struct {
 	cl_mem d_factor;
 	cl_mem d_sum;
 	cl_mem d_check;		// work checksum {lo, hi} between checkpoints (see README, Checksum)
-	cl_mem d_primes, d_setup, d_num_survivors, d_prec, d_kd, d_cls, d_lsym, d_hidx;
+	cl_mem d_primes, d_setup, d_num_survivors, d_prec, d_kd, d_cls, d_lsym;
 	cl_mem d_kcnt, d_tbase;	// per (prime, k) class offset and first slot, per prime target pool block
 	cl_mem d_primecount;
 	cl_mem d_bitmap;
