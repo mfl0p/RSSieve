@@ -1728,6 +1728,7 @@ void cl_sieve( oclDevice hardware, workStatus & st, searchData & sd ){
 			// first segment of a batch: queue the marker the CPU will wait on
 			if(!batch_pending){
 				batch_event = ocl_marker_event(hardware);
+				ocl_check(clFlush(hardware.queue), "clFlush");
 				batch_pending = true;
 				batch_segments = 0;
 			}
