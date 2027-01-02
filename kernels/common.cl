@@ -192,7 +192,15 @@ STATIC_INLINE ulong m_sqr(ulong a, ulong p, ulong q){
 		: "=l"(r) : "l"(a), "l"(p), "l"(q));
 	return r;
 #else
-	return m_mul(a, a, p, q);
+	// return m_mul(a, a, p, q);
+	const uint a0 = (uint)a, a1 = (uint)(a >> 32);
+	const ulong p00 = (ulong)a0 * a0, p01 = (ulong)a0 * a1, p11 = (ulong)a1 * a1;
+	const ulong lo = p00 + (p01 << 33);
+	const ulong hi = p11 + (p01 >> 31) + (lo < p00);
+	const ulong m = lo * q;
+	const ulong mp = mul_hi(m, p);
+	const ulong r = hi - mp;
+	return ( hi < mp ) ? r + p : r;
 #endif
 }
 
