@@ -83,12 +83,24 @@
 
 */
 
+// NB a power of 2 (the host uses PLAN_MAXM/2): bucket positions and offsets by shifts and masks, no multiply
+#if NB >= 2 && NB <= (1 << 24) && (NB & (NB - 1)) == 0
+#define NB_POW2 1
+#define NB_LOG2 ((NB >= 2) + (NB >= 4) + (NB >= 8) + (NB >= 16) + (NB >= 32) + (NB >= 64) + (NB >= 128) + (NB >= 256) + \
+		 (NB >= 512) + (NB >= 1024) + (NB >= 2048) + (NB >= 4096) + (NB >= 8192) + (NB >= 16384) + (NB >= 32768) + \
+		 (NB >= 65536) + (NB >= 131072) + (NB >= 262144) + (NB >= 524288) + (NB >= 1048576) + (NB >= 2097152) + \
+		 (NB >= 4194304) + (NB >= 8388608) + (NB >= 16777216))
+#endif
 #define HASH_MUL 0x9E3779B1u			// 2^32 / golden ratio, multiplicative hash
 #define LANE_ONES 0x00010001u			// 1 in each 16-bit lane of a word
 #define LANE_HIGH_BITS 0x80008000u		// top bit of each 16-bit lane of a word
 
 // nonzero iff some 16-bit lane of x is zero (exact: a zero lane never borrows into the lanes below it)
 #define LANE_ZERO(x) (((x) - LANE_ONES) & ~(x) & LANE_HIGH_BITS)
+// The lanes of a bucket are filled in order (word 0 low, word 0 high, word 1 low, word 1 high: an insert
+// takes the first empty lane, and fingerprints are never 0), so a word has an empty lane iff its high
+// lane is empty, and a bucket iff the high lane of word 1 is.
+#define WORD_HAS_ROOM(w) ((w) < 0x10000u)
 
 // Is k*b^n+c still a candidate?  Read only: bits are cleared by the clearfactors kernel after
 // the whole segment has run, so every prime in a segment that divides a remaining term reports it,
@@ -114,7 +126,11 @@ STATIC_INLINE uint hash_position(ulong value, uint *fingerprint){
 	const uint hash = (uint)value * HASH_MUL;
 	const uint fp = (hash >> 5) & 0xFFFFu;
 	*fingerprint = fp ? fp : 1u;
+#ifdef NB_POW2
+	return hash >> (32 - NB_LOG2);		// NB a power of 2: the same as mul_hi(hash, NB), a shift instead of a multiply
+#else
 	return mul_hi(hash, (uint)NB);		// scale to [0, NB) without a divide
+#endif
 }
 
 // Insert baby step value B^-j.  The fingerprint goes into the first empty lane of the home bucket
@@ -126,9 +142,9 @@ STATIC_INLINE uint hash_position(ulong value, uint *fingerprint){
 // without branches: returns 1 if it did, 0 if the bucket is full or another work-item changed the
 // word first (then bucket_val holds the word's new value).
 STATIC_INLINE int hash_try_insert(__local uint *l_words, uint bucket, uint2 *bucket_val, uint fp){
-	const uint word = (LANE_ZERO(bucket_val->x)) ? 0u : 1u;		// the first word with an empty lane
+	const uint word = WORD_HAS_ROOM(bucket_val->x) ? 0u : 1u;	// the first word with an empty lane
 	const uint old_word = word ? bucket_val->y : bucket_val->x;
-	if( !LANE_ZERO(old_word) ) return 0;				// both words full
+	if( !WORD_HAS_ROOM(old_word) ) return 0;			// both words full
 	const uint new_word = old_word | ((old_word & 0xFFFFu) ? (fp << 16) : fp);	// the word's first empty lane
 	const uint prev = atomic_cmpxchg(&l_words[(bucket<<1) + word], old_word, new_word);
 	if(prev == old_word) return 1;
@@ -146,17 +162,23 @@ STATIC_INLINE int hash_try_insert(__local uint *l_words, uint bucket, uint2 *buc
 STATIC_INLINE void hash_insert(__local uint *l_words, ulong value){
 	uint fp;
 	uint bucket = hash_position(value, &fp);
-	uint2 bucket_val = ((__local const uint2 *)l_words)[bucket];
+	// First attempt without reading the bucket: most buckets are empty when a value is inserted, and
+	// then fp goes into lane 0.  (Word 1 is only written when word 0 is full, so word 0 == 0 means
+	// the bucket is empty.)
+	uint2 bucket_val;
+	bucket_val.x = atomic_cmpxchg(&l_words[bucket << 1], 0u, fp);
+	if(bucket_val.x == 0u) return;
+	bucket_val.y = l_words[(bucket << 1) + 1];
 	if( hash_try_insert(l_words, bucket, &bucket_val, fp) ) return;
 	// a second attempt, also outside the loop: the lane lost a race (bucket_val holds the new word),
 	// or the home bucket is full
-	if( !LANE_ZERO(bucket_val.x) && !LANE_ZERO(bucket_val.y) ){
+	if( !WORD_HAS_ROOM(bucket_val.y) ){
 		bucket = (bucket + 1 == NB) ? 0 : bucket + 1;
 		bucket_val = ((__local const uint2 *)l_words)[bucket];
 	}
 	if( hash_try_insert(l_words, bucket, &bucket_val, fp) ) return;
 	while(true){
-		if( !LANE_ZERO(bucket_val.x) && !LANE_ZERO(bucket_val.y) ){
+		if( !WORD_HAS_ROOM(bucket_val.y) ){
 			bucket = (bucket + 1 == NB) ? 0 : bucket + 1;		// bucket full, linear probe
 			bucket_val = ((__local const uint2 *)l_words)[bucket];
 		}
@@ -164,23 +186,47 @@ STATIC_INLINE void hash_insert(__local uint *l_words, ulong value){
 	}
 }
 
+// the low 16 bits of x in both 16-bit lanes of a word.  NVIDIA: one byte permute (prmt, sm_20), where the
+// compiler would otherwise multiply by 0x10001 on the multiply pipe, which the mulmods keep busy.
+STATIC_INLINE uint lanes16(uint x){
+#if defined(__NV_CL_C_VERSION)
+	uint r;
+	asm("prmt.b32 %0, %1, 0, 0x1010;" : "=r"(r) : "r"(x));
+	return r;
+#else
+	return (x & 0xFFFFu) | (x << 16);
+#endif
+}
+
 // Is value possibly in the table?  Returns 1 if a probed bucket holds its fingerprint, else 0.
 // Probes buckets from the home bucket until one has an empty lane (an insert would have stopped
-// there).  LANE_ZERO of bucket^fp_lanes finds a matching fingerprint, LANE_ZERO of the bucket an
-// empty lane; each bucket is tested as its two 32-bit words.  A match is only a candidate (16-bit
+// there).  LANE_ZERO of bucket^fp_lanes finds a matching fingerprint (each bucket is tested as its
+// two 32-bit words), WORD_HAS_ROOM of word 1 an empty lane.  A match is only a candidate (16-bit
 // fingerprints, about 1 false match in 10^4 lookups at full load): the giant kernel finds its j
 // or rejects it.
 STATIC_INLINE int hash_probe(__local const uint2 *l_buckets, ulong value){
+	const uint hash = (uint)value * HASH_MUL;
+	const uint fp_lanes = (hash & 0x001FFFE0u) ? lanes16(hash >> 5) : LANE_ONES;	// the fingerprint of hash_position in both lanes of a word
+#ifdef NB_POW2
+	// the home bucket's byte offset, hash_position's bucket * 8, from shifts and a mask (no multiply)
+	uint off = (hash >> (32 - NB_LOG2 - 3)) & ((NB - 1u) << 3);
+	#define PROBE_BUCKET(o) (*(__local const uint2 *)((__local const uchar *)l_buckets + (o)))
+	#define PROBE_NEXT(o) (((o) + 8u) & ((NB - 1u) << 3))
+#else
 	uint fp;
-	uint bucket = hash_position(value, &fp);
-	const uint fp_lanes = fp | (fp << 16);		// fp in both lanes of a word
+	uint off = hash_position(value, &fp);
+	#define PROBE_BUCKET(o) (l_buckets[o])
+	#define PROBE_NEXT(o) (((o) + 1 == NB) ? 0 : (o) + 1)
+#endif
 	while(true){
-		const uint2 bucket_val = l_buckets[bucket];
+		const uint2 bucket_val = PROBE_BUCKET(off);
 		const uint d0 = bucket_val.x ^ fp_lanes, d1 = bucket_val.y ^ fp_lanes;	// a lane is 0 where the fingerprint matches
 		if( LANE_ZERO(d0) | LANE_ZERO(d1) ) return 1;
-		if( LANE_ZERO(bucket_val.x) | LANE_ZERO(bucket_val.y) ) return 0;	// bucket has an empty lane, not found
-		bucket = (bucket + 1 == NB) ? 0 : bucket + 1;
+		if( WORD_HAS_ROOM(bucket_val.y) ) return 0;	// bucket has an empty lane, not found
+		off = PROBE_NEXT(off);
 	}
+	#undef PROBE_BUCKET
+	#undef PROBE_NEXT
 }
 
 // p divides k*b^n+c.  Record it if the term is still in the bitmap.  Otherwise (n is not a term of the input, or the term
@@ -285,7 +331,7 @@ __kernel void giant(
 	const uint lid = get_local_id(0);
 	const uint local_size = get_local_size(0);
 
-	LOCAL ulong l_buckets[NB];		// hash table fingerprints
+	LOCAL ulong l_buckets[NB] __attribute__((aligned(16)));	// hash table fingerprints (16-byte aligned: cleared with 16-byte stores)
 	LOCAL ulong l_pow[TAB_SIZE];		// start power tables, see below
 	LOCAL prec l_rec;			// the record of the next prime, loaded ahead
 	LOCAL ulong l_cand_val[CAND_MAX];	// candidates: looked up value
@@ -351,7 +397,11 @@ __kernel void giant(
 		for(uint i = 0; i < 4; ++i) x = m_sqr(x, p, pinv);	// x^256 = (x^16)^16
 		l_pow[of_bm ? TAB_BM_256 : TAB_BINV_256] = x;
 	}
+#if (NB & 1) == 0
+	for(uint i = lid; i < NB/2; i += local_size) ((__local uint4 *)l_buckets)[i] = (uint4)(0u);	// two buckets per store
+#else
 	for(uint i = lid; i < NB; i += local_size) l_buckets[i] = 0;
+#endif
 	if(lid == 0){ l_B_order = 0xffffffffu; l_ncand = 0; }
 	barrier(CLK_LOCAL_MEM_FENCE);
 
@@ -385,11 +435,14 @@ __kernel void giant(
 	__local uint *l_words = (__local uint *)l_buckets;
 	{
 		ulong baby_val = baby_start;
-		for(uint j = lid; j < baby_steps; j += local_size){
+		uint j = lid;
+		if(j < baby_steps) while(true){
 			if(j && baby_val == mont_one) atomic_min(&l_B_order, j);	// order of B found
 			check += baby_val;
 			hash_insert(l_words, baby_val);
-			baby_val = m_mul(baby_val, baby_mul, p, pinv);
+			j += local_size;
+			if(j >= baby_steps) break;
+			baby_val = m_mul(baby_val, baby_mul, p, pinv);		// the next baby step (none after the last)
 		}
 	}
 	if(lid == 0) l_next_prime = next_pos;
@@ -438,8 +491,8 @@ __kernel void giant(
 				giant_i = 0;					// next target, from B^0
 				if(++t < num_k) gamma = k_data[t].tgt;
 			}
-			else{
-				gamma = m_mul(gamma, bm, p, pinv);		// next giant step
+			else if(c + 1 < u_count){
+				gamma = m_mul(gamma, bm, p, pinv);		// next giant step (none after the chunk's last)
 			}
 		}
 	}

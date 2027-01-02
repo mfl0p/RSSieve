@@ -1223,7 +1223,7 @@ void build_giant_kernels(progData & pd, oclDevice hardware, workStatus & st, sea
 	pd.giant.local_size = ls;
 	sd.ls = ls;
 
-	// setup kernels: setupprime (one work-item per prime), setupk (two prime and k pairs per work-item), setuprecord (per prime),
+	// setup kernels: setupprime (one work-item per prime), setupk (four prime and k pairs per work-item), setuprecord (per prime),
 	// setuptargets (four prime and k pairs per work-item)
 	// setuprecord plans m and M with the fixed PLAN_LS and PLAN_MAXM (subseq.h), not the giant kernel's local size
 	snprintf(cldef, sizeof(cldef), "-DKCOUNT=%d -DTMAX=%u -DQSUB=%u -DNMIN=%uu -DNMAX=%uu -DBASE=%u -DPLAN_LS=%u -DPLAN_MAXM=%u -DCB=%u -DCG=%u -DCLSW=%u -DPSIZE=%u -DTPOOL=%uu",
@@ -1526,7 +1526,7 @@ void cl_sieve( oclDevice hardware, workStatus & st, searchData & sd ){
 	ocl_set_global( pd.getsegprimes, (sd.range/60)+1 );
 	ocl_set_global( pd.setupprime, sd.psize );				// one work-item per prime
 	{
-		// setupk: each work-item tests SETUPK_PAIRS = 2 (prime, k) pairs (kernels/setup.cl), and the list
+		// setupk: each work-item tests SETUPK_PAIRS = 4 (prime, k) pairs (kernels/setup.cl), and the list
 		// entries keep the pair index in 31 bits
 		const uint64_t pairs = (uint64_t)sd.psize * st.kcount;
 		if(pairs >= 0x7FFFFFFFULL){
@@ -1535,7 +1535,7 @@ void cl_sieve( oclDevice hardware, workStatus & st, searchData & sd ){
 			exit(EXIT_FAILURE);
 		}
 		const uint64_t ls_k = pd.setupk.local_size;
-		ocl_set_global( pd.setupk, (pairs + 2*ls_k - 1) / (2*ls_k) * ls_k );	// two pairs per work-item
+		ocl_set_global( pd.setupk, (pairs + 4*ls_k - 1) / (4*ls_k) * ls_k );	// four pairs per work-item
 	}
 	ocl_set_global( pd.setuprecord, sd.psize );				// one work-item per prime
 	{
@@ -1656,7 +1656,7 @@ void cl_sieve( oclDevice hardware, workStatus & st, searchData & sd ){
 	// are kept and the sieve goes on from it (see getResults), with a budget below what overflowed.
 	const double budget_fill = 0.5 * sd.numresults;	// factors the budget aims for
 	uint32_t seg_primes = sd.range_primes;		// primes per segment, at most range_primes
-	uint32_t min_seg_primes = seg_primes;		// the smallest used, for the report
+	uint32_t min_seg_primes = seg_primes;		// the smallest used, for the self test
 	uint64_t budget = 16 * (uint64_t)seg_primes;	// primes to queue before the next read
 	uint64_t queued = 0;				// primes queued since the last read (seg_primes per segment)
 	uint64_t read_count = 0, overflow_count = 0;	// reads of the results, and those that found an overflow
@@ -1829,13 +1829,9 @@ void cl_sieve( oclDevice hardware, workStatus & st, searchData & sd ){
 	msg_out("  Checksum           %016" PRIX64 "\n", st.checksum);	// stdout only
 	msg("  Sieve time         %.3f s\n", sieve_sec);
 	msg("  Average batch      %.1f segments (%" PRIu64 " batches)\n", avg_batch, batch_count);
-	sd.result_reads = read_count;
+	sd.result_reads = read_count;		// for the self test
 	sd.overflow_reads = overflow_count;
 	sd.min_seg_primes = min_seg_primes;
-	if(overflow_count || min_seg_primes < sd.range_primes)
-		msg("  Result reads       %" PRIu64 " (%" PRIu64 " after a factor array overflow, segments down to %u primes)\n", read_count, overflow_count, min_seg_primes);
-	else
-		msg("  Result reads       %" PRIu64 "\n", read_count);
 	msg("Sieve complete\n");
 
 	// cleanup

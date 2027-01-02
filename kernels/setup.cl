@@ -54,7 +54,7 @@
 			constants, b^NMIN, b^d and b^-d.  Written as a structure of arrays (see sinfo
 			below): the stores of a warp go to neighbouring words, and only the components
 			used are written.
-	  setupk	two (prime, k) pairs per work-item, prime-major, so neighbouring work-items share a
+	  setupk	four (prime, k) pairs per work-item, prime-major, so neighbouring work-items share a
 			prime and its exponent E.  The pairs that pass the quadratic character test are
 			packed into a local list before the K'^E powmod, so it runs on full warps, and
 			the list is sorted by the primes' component counts and largest orders, so the
@@ -509,22 +509,26 @@ STATIC_INLINE uint subseq_res0(__global const ulong *g_setup, uint prime_idx, ui
 	the others (with one pair per lane every warp ran it, at about 50% of its lanes), so the
 	pairs that pass are packed into a local list first.
 	Phase 2 (the list): K'^E, the residue class and the subsequence count, one list entry per lane
-	and round, so the powmods run on full warps.  The list keeps the pairs of a prime together.
+	at a time, so the powmods run on full warps.  The list is sorted by work (see setupk_sort_key)
+	and taken heaviest first from a local counter: a warp that finishes early takes the next
+	entries, so the warps of a work-group finish at about the same time (a fixed split left most
+	warps waiting at the final barrier for the slowest one).
 
 	Kernel arguments
 	  g_primecount    [0] primes in this batch
 	  g_setup         per-prime setup data from setupprime
 	  g_num_survivors per-prime target counter S: each (prime, k) reserves its targets' slots 0..S-1 here
-	  g_kcnt          output, one entry per (prime, k): .x = class_offset (hoff of subsequence 0), or
-	                  KCNT_NONE if the k has no targets, .y = its first slot.  setuptargets writes the
-	                  targets once setuprecord has placed the prime's S targets in the target pool.
+	  g_kcnt          output, one entry per (prime, k): .x = class_offset (hoff of subsequence 0) and
+	                  the k's number of targets, packed (KCNT_PACK), or KCNT_NONE if the k has no
+	                  targets, .y = its first slot.  setuptargets writes the targets once setuprecord
+	                  has placed the prime's S targets in the target pool.
 	  g_class_bits    per k bitmap: does residue class n mod g (g | 720) contain any remaining terms
 	  g_lsym          per k quadratic character tables (see kprime_character)
 	  g_check         work checksum {lo, hi}: every searched prime p and every K'^E (pairs that pass the
 	                  quadratic character test) is hashed and added
 */
 #define SETUPK_MAX_LS 256		// the host caps setupk's local size at this
-#define SETUPK_PAIRS 2			// (prime, k) pairs tested per work-item: about one passes per work-item
+#define SETUPK_PAIRS 4			// (prime, k) pairs tested per work-item: about two pass per work-item
 #define SETUPK_CHAR_POS 0x80000000u	// list entry: pair index, top bit set if (K'/p) = +1
 
 // Phase 1 for one pair: the quadratic character shortcut.  Returns the list entry (pair index,
@@ -559,6 +563,13 @@ STATIC_INLINE uint setupk_char(uint pair, uint prime_idx, __global const ulong *
 	}
 	return pair | ((character > 0) ? SETUPK_CHAR_POS : 0u);
 }
+
+// g_kcnt .x of a k with targets: its class_offset and its number of targets (kept subsequences),
+// class_offset*QSUB + count-1.  count <= D/d <= QSUB and d*QSUB <= 2^31 (setupprime leaves out the
+// components that would make D exceed 32 bits), so this is below 2^31 and never KCNT_NONE.
+#define KCNT_PACK(class_offset, count)	((class_offset) * (uint)QSUB + ((count) - 1))
+#define KCNT_OFFSET(x)			((x) / (uint)QSUB)
+#define KCNT_COUNT(x)			((x) % (uint)QSUB + 1)
 
 // g_kcnt entry of a k with no targets
 STATIC_INLINE uint2 kcnt_none(void){
@@ -661,7 +672,7 @@ STATIC_INLINE uint2 setupk_class(uint entry, __global const ulong *g_setup, __gl
 	}
 	if(!count) return kcnt_none();
 	uint2 e;
-	e.x = class_offset;
+	e.x = KCNT_PACK(class_offset, count);
 	e.y = atomic_add(&g_num_survivors[prime_idx], count);
 	return e;
 }
@@ -679,6 +690,7 @@ __kernel void setupk(
 	LOCAL uint l_sorted[SETUPK_PAIRS * SETUPK_MAX_LS];	// the same, by sort key
 	LOCAL uint l_key_pos[SETUPK_SORT_KEYS];			// pairs per key, then the first position of each key
 	LOCAL uint l_count;
+	LOCAL uint l_next;					// phase 2: the next list position to take
 	LOCAL uint l_check[2];					// this work-group's checksum {lo, hi}
 	ulong check = 0;					// this work-item's checksum
 
@@ -687,7 +699,7 @@ __kernel void setupk(
 	const uint first_pair = get_group_id(0) * (SETUPK_PAIRS * ls);
 	const uint prime_count = min(g_primecount[0], (uint)PSIZE);
 
-	if(lid == 0){ l_count = 0; l_check[0] = 0; l_check[1] = 0; }
+	if(lid == 0){ l_count = 0; l_next = 0; l_check[0] = 0; l_check[1] = 0; }
 	for(uint k = lid; k < SETUPK_SORT_KEYS; k += ls) l_key_pos[k] = 0;
 	barrier(CLK_LOCAL_MEM_FENCE);
 
@@ -699,7 +711,7 @@ __kernel void setupk(
 	barrier(CLK_LOCAL_MEM_FENCE);		// orders l_list and l_count only: no g_kcnt entry is written in both phases
 
 	// the list sorted by the primes' sort keys (counting sort, the order within a key is arbitrary):
-	// work-item lid has entries lid and lid+ls (count <= SETUPK_PAIRS*ls)
+	// work-item lid has entries lid, lid+ls, ... (count <= SETUPK_PAIRS*ls)
 	const uint count = l_count;
 	uint key[SETUPK_PAIRS], rank[SETUPK_PAIRS];
 	for(uint i = 0; i < SETUPK_PAIRS; ++i){
@@ -721,9 +733,13 @@ __kernel void setupk(
 	}
 	barrier(CLK_LOCAL_MEM_FENCE);
 
-	// phase 2: the sorted list
-	for(uint i = lid; i < count; i += ls){
-		const uint entry = l_sorted[i];
+	// phase 2: the sorted list, heaviest keys first.  Positions are taken from a local counter, so a
+	// warp whose pairs finish early takes more of them (the lanes of a warp take neighbouring
+	// positions, which have about the same work) and the work-group's warps finish together.
+	while(true){
+		const uint i = atomic_inc(&l_next);
+		if(i >= count) break;
+		const uint entry = l_sorted[count - 1 - i];
 		g_kcnt[entry & ~SETUPK_CHAR_POS] = setupk_class(entry, g_setup, g_num_survivors, g_class_bits, &check);
 	}
 
@@ -746,7 +762,7 @@ __kernel void setupk(
 	Kernel arguments
 	  g_primecount    [0] primes in this batch
 	  g_setup         per-prime setup data from setupprime
-	  g_kcnt          per (prime, k) class_offset and first slot, from setupk
+	  g_kcnt          per (prime, k) class_offset and number of targets (KCNT_PACK) and first slot, from setupk
 	  g_tbase         per prime: start of its targets in g_kd, or KCNT_NONE (no record), from setuprecord
 	  g_kd            output: the target pool, S entries per prime record, giant reads rec.toff
 	  g_class_bits    per k bitmap: does residue class n mod g (g | 720) contain any remaining terms
@@ -763,7 +779,8 @@ STATIC_INLINE void setuptargets_pair(uint pair, __global const ulong *g_setup, _
 	const uint tbase = g_tbase[prime_idx];
 
 	const ulong p = SI_U64(SI_P, prime_idx), pinv = SI_U64(SI_PINV, prime_idx), mont_one = SI_U64(SI_MONT_ONE, prime_idx);
-	const uint class_offset = e.x;
+	const uint class_offset = KCNT_OFFSET(e.x);
+	uint remaining = KCNT_COUNT(e.x);	// targets of this k, at least 1 (setupk counted them)
 	uint slot = tbase + e.y;
 
 	// K' = -c*k, as in setupk
@@ -775,21 +792,9 @@ STATIC_INLINE void setuptargets_pair(uint pair, __global const ulong *g_setup, _
 
 	__global const uint *cls = g_class_bits + k_idx*CLSW;
 	const uint class_mod = SI_U32(SI_CLASS_MOD, prime_idx);
-	const uint n_sub = SI_U32(SI_N_SUB, prime_idx), cls_mod = SI_U32(SI_CLS_MOD, prime_idx), cls_off = SI_U32(SI_CLS_OFF, prime_idx), res_step = SI_U32(SI_RES_STEP, prime_idx);
+	const uint cls_mod = SI_U32(SI_CLS_MOD, prime_idx), cls_off = SI_U32(SI_CLS_OFF, prime_idx), res_step = SI_U32(SI_RES_STEP, prime_idx);
 
-	// the k's last kept subsequence, with bit tests only (the k has at least one, setupk counted it):
-	// the b^d steps below stop there instead of running through every subsequence
 	const uint res0 = subseq_res0(g_setup, prime_idx, class_offset);
-	uint last_j = 0;
-	{
-		uint res = res0;
-		for(uint j = 0, hoff = class_offset; j < n_sub && hoff <= NMAX - NMIN; ++j, hoff += class_mod){
-			const uint bit = cls_off + res;
-			if( (cls[bit >> 5] >> (bit & 31)) & 1 ) last_j = j;
-			res += res_step;
-			if(res >= cls_mod) res -= cls_mod;
-		}
-	}
 
 	// BSGS target of subsequence j: K' * b^(NMIN+hoff+j*d).  The giant kernel solves target * B^u == 1.
 	ulong target = m_mul(kprime_mont, SI_U64(SI_BASE_TO_NMIN, prime_idx), p, pinv);
@@ -801,8 +806,8 @@ STATIC_INLINE void setuptargets_pair(uint pair, __global const ulong *g_setup, _
 			kd out = { target, k_idx, hoff };
 			g_kd[slot] = out;
 			++slot;
+			if(--remaining == 0) break;		// the k's last kept subsequence: no b^d steps past it
 		}
-		if(j == last_j) break;
 		target = m_mul(target, SI_U64(SI_CLASS_BASE, prime_idx), p, pinv);	// times b^d
 		res += res_step;
 		if(res >= cls_mod) res -= cls_mod;
